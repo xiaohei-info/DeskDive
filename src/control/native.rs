@@ -254,7 +254,11 @@ pub(super) async fn resolve_launch(
     }
 }
 
-pub(super) fn focused(observation: &Observation, target: &str) -> bool {
+pub(super) fn focused(
+    observation: &Observation,
+    target: &str,
+    resolved_app: Option<&str>,
+) -> bool {
     let target = target.trim();
     if target.is_empty() {
         return false;
@@ -263,10 +267,11 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     observation.active_window.as_ref().is_some_and(|window| {
         window.id.eq_ignore_ascii_case(target)
             || window.title.trim().to_lowercase() == needle
-            || window
-                .app
-                .as_deref()
-                .is_some_and(|app| app.trim().to_lowercase() == needle)
+            || window.app.as_deref().is_some_and(|app| {
+                let app = app.trim();
+                app.to_lowercase() == needle
+                    || resolved_app.is_some_and(|resolved| app.eq_ignore_ascii_case(resolved))
+            })
     })
 }
 
@@ -681,6 +686,28 @@ mod tests {
         assert!(matches!(
             launcher("focus_window", "Ubuntu   24.04\t[Running]"),
             Err(ControlError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn focused_target_matches_resolved_bundle_identifier() {
+        let obs = observation_with_window(Some(WindowInfo {
+            id: "10".into(),
+            title: "main.rs".into(),
+            app: Some("com.microsoft.VSCode".into()),
+            editable: None,
+            bounds: None,
+        }));
+        assert!(!focused(&obs, "Visual Studio Code", None));
+        assert!(focused(
+            &obs,
+            "Visual Studio Code",
+            Some("com.microsoft.VSCode")
+        ));
+        assert!(!focused(
+            &obs,
+            "Visual Studio Code",
+            Some("com.google.Chrome")
         ));
     }
 }

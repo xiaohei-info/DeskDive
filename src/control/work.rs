@@ -826,6 +826,7 @@ impl Work {
         &mut self,
         update: Update,
         instant: bool,
+        for_brain: bool,
         pin: Option<&ResolvedAction>,
         before_out: Option<&mut Observation>,
         raw_desktop: &dyn DesktopBackend,
@@ -835,6 +836,7 @@ impl Work {
         let result = telemetry::scope_motion(self.execute_inner(
             update,
             instant,
+            for_brain,
             pin,
             before_out,
             raw_desktop,
@@ -888,6 +890,7 @@ impl Work {
         &mut self,
         update: Update,
         instant: bool,
+        for_brain: bool,
         pin: Option<&ResolvedAction>,
         before_out: Option<&mut Observation>,
         raw_desktop: &dyn DesktopBackend,
@@ -987,6 +990,7 @@ impl Work {
         let started_at = Instant::now();
         let mut predicate = None;
         let mut resolved_window_id: Option<String> = None;
+        let mut resolved_app: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
         let (receipt, target_roi) = match update {
@@ -1079,12 +1083,31 @@ impl Work {
                                 }
                             }
                         } else {
+                            #[cfg(target_os = "macos")]
+                            if !self
+                                .desktop
+                                .capabilities()
+                                .intervention
+                                .is_some_and(|i| i.source == crate::desktop::InterventionSource::Fake)
+                            {
+                                match self
+                                    .wait(crate::desktop::macos::resolve_launch_target(&target))
+                                    .await
+                                {
+                                    Ok(resolved) => resolved_app = Some(resolved.identity),
+                                    Err(ControlError::Desktop(
+                                        DesktopError::Unavailable(_)
+                                        | DesktopError::InvalidInput(_),
+                                    )) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
                             if let Some(confirmed) = self
                                 .confirm_already_focused(
                                     &mut before,
                                     before_out,
                                     started_at,
-                                    |obs| native::focused(obs, &target),
+                                    |obs| native::focused(obs, &target, resolved_app.as_deref()),
                                 )
                                 .await?
                             {
@@ -1212,7 +1235,7 @@ impl Work {
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
         }
-        if predicate.is_none() && self.verify.local_receipts() {
+        if !for_brain && predicate.is_none() && self.verify.local_receipts() {
             let change = self
                 .wait(crate::frame::receipt_change(
                     raw_desktop,
@@ -1253,7 +1276,7 @@ impl Work {
         let verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
             native::verify_focused_window_id(&check.after, expected_id)
         } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
-            && native::focused(&check.after, target)
+            && native::focused(&check.after, target, resolved_app.as_deref())
         {
             Verdict::Confirmed {
                 reason: "Window focused".into(),

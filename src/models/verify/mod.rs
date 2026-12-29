@@ -151,17 +151,43 @@ fn outcome(check: &Check, explicit: Option<Rect>) -> ActionOutcome {
     }
 }
 
+fn normalize_separators(value: &str) -> String {
+    value
+        .to_lowercase()
+        .split(|c: char| matches!(c, '.' | '_' | '-') || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn evaluate_predicate(check: &Check, predicate: &OsPredicate) -> Verdict {
     match predicate {
         OsPredicate::WindowTitleContains(needle) => {
             let Some(window) = &check.after.active_window else {
                 return unknown();
             };
-            if window.title.is_empty() || needle.trim().is_empty() {
+            let needle = needle.trim();
+            if needle.is_empty() {
                 return unknown();
             }
+            let title = window.title.trim();
+            let app = window.app.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if title.is_empty() && app.is_none() {
+                return unknown();
+            }
+            let needle_lower = needle.to_lowercase();
+            let title_matches = !title.is_empty() && title.to_lowercase().contains(&needle_lower);
+            let app_matches = app.is_some_and(|app| {
+                let app_lower = app.to_lowercase();
+                if app_lower.contains(&needle_lower) {
+                    return true;
+                }
+                let normalized_needle = normalize_separators(needle);
+                !normalized_needle.is_empty()
+                    && normalize_separators(app).contains(&normalized_needle)
+            });
             verdict(
-                window.title.to_lowercase().contains(&needle.to_lowercase()),
+                title_matches || app_matches,
                 "Window title matches",
                 "Window title does not match",
             )
@@ -308,5 +334,64 @@ mod tests {
             Verdict::Contradicted { .. }
         ));
         assert!(matches!(evaluate(&caret, None), Verdict::Uncertain { .. }));
+    }
+
+    #[test]
+    fn window_title_predicate_matches_macos_app_bundle_identifiers() {
+        use crate::desktop::{Observation, WindowInfo};
+        use image::RgbaImage;
+        let check_with = |title: &str, app: Option<&str>, needle: &str| {
+            let before = Observation {
+                observation_id: 1,
+                captured_at: tokio::time::Instant::now(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 48,
+                },
+                frame: Arc::new(RgbaImage::new(64, 48)),
+                monitors: vec![],
+                active_window: None,
+                pointer: None,
+            };
+            let mut after = before.clone();
+            after.observation_id = 2;
+            after.active_window = Some(WindowInfo {
+                id: "42".into(),
+                title: title.into(),
+                app: app.map(str::to_owned),
+                bounds: None,
+                editable: None,
+            });
+            Check {
+                before,
+                after,
+                target_roi: None,
+                expected_effect: "Focus browser".into(),
+                stop_condition: None,
+                predicate: Some(OsPredicate::WindowTitleContains(needle.into())),
+            }
+        };
+        assert!(matches!(
+            evaluate(&check_with("GitHub", Some("com.google.Chrome"), "Google Chrome"), None),
+            Verdict::Confirmed { .. }
+        ));
+        assert!(matches!(
+            evaluate(&check_with("GitHub", Some("com.google.Chrome"), "Chrome"), None),
+            Verdict::Confirmed { .. }
+        ));
+        assert!(matches!(
+            evaluate(&check_with("", Some("com.google.Chrome"), "Google Chrome"), None),
+            Verdict::Confirmed { .. }
+        ));
+        assert!(matches!(
+            evaluate(&check_with("Files", Some("com.apple.finder"), "Calculator"), None),
+            Verdict::Contradicted { .. }
+        ));
+        assert!(matches!(
+            evaluate(&check_with("", None, "Google Chrome"), None),
+            Verdict::Uncertain { .. }
+        ));
     }
 }

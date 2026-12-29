@@ -1485,4 +1485,60 @@ mod tests {
         })));
         assert!(owner.reconcile_after.is_some());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn brain_click_with_os_verifier_captures_post_action_frame_and_allows_followup_click() {
+        let click = Update::Ready(Action::Click {
+            target: Target::Point(crate::desktop::NormPoint { x: 0.5, y: 0.6 }),
+            button: crate::desktop::MouseButton::Left,
+            count: 1,
+        });
+        let mut owner = test_owner();
+        owner.begin_turn();
+        let before = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&before, false);
+        owner.last = Some(before.clone());
+        owner.open_attempt(&Destination::new(owner.proposal_origin()), &click);
+
+        let mut work = owner.work();
+        let raw_desktop = work.desktop.clone();
+        let pin = ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Click {
+                target: ResolvedTarget {
+                    point: (
+                        before.bounds.x + (before.bounds.width as i32) / 2,
+                        before.bounds.y + ((before.bounds.height as i32) * 3) / 5,
+                    ),
+                    bounds: None,
+                },
+                button: crate::desktop::MouseButton::Left,
+                count: 1,
+            },
+        };
+        work.evaluate(&before, &pin).await.unwrap();
+        let mut before_copy = before.clone();
+        let result = work
+            .execute(
+                click.clone(),
+                false,
+                true,
+                Some(&pin),
+                Some(&mut before_copy),
+                raw_desktop.as_ref(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::AppliedUnverified { .. }));
+        let after = work.last.as_ref().expect("post-action frame captured").clone();
+        assert_ne!(after.observation_id, before.observation_id);
+        owner.publish_observation(&after, false);
+        owner.last = Some(after);
+        owner.settle_attempt(&Ok(result));
+        assert!(owner.reconcile_after.is_none());
+        assert!(owner.unresolved.is_empty());
+        assert!(owner.input_error(&click, false).is_none());
+    }
 }

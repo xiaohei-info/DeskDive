@@ -3026,7 +3026,7 @@ impl Owner {
                     work.last = None;
                     result?
                 } else {
-                    match work.execute(update, instant, pin.as_ref(), before.as_mut(), raw_desktop.as_ref(), checkpoints.as_deref()).await {
+                    match work.execute(update, instant, reply.tool.is_some(), pin.as_ref(), before.as_mut(), raw_desktop.as_ref(), checkpoints.as_deref()).await {
                         Ok(result) => result,
                         Err(error) => {
                             if primitive && let Some(receipt) = work.attempt.as_ref()
