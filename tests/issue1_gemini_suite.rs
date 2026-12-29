@@ -1124,12 +1124,9 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
     assert!(io.applied.lock().unwrap().is_empty());
     send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
-    send(
-        &mut ws,
-        json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}}),
-    )
-    .await;
     wait_listening(&handle).await;
+    assert_retired(&mut ws).await;
+    handle.command("fresh request".into()).await.unwrap();
     let (_next, setup) = live_setup(&listener).await;
     assert!(!setup.to_string().contains("abandoned request"));
     handle.stop().await.unwrap();
@@ -2010,9 +2007,10 @@ async fn owner_memory_reload_preserves_the_late_turn_once_with_empty_or_nonempty
         assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], first);
         if earlier {
             send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end1","name":"finish","args":{"status":"completed","summary":"earlier answer"}}]}})).await;
-            send(&mut ws, json!({"serverContent":{"outputTranscription":{"text":"earlier answer"},"turnComplete":true}})).await;
             wait_listening(&owner).await;
+            assert_retired(&mut ws).await;
             owner.command("late command".into()).await.unwrap();
+            (ws, _) = live_setup(&listener).await;
             assert!(
                 receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
                     .is_object()
@@ -2032,8 +2030,15 @@ async fn owner_memory_reload_preserves_the_late_turn_once_with_empty_or_nonempty
                 .is_err()
         );
         send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"late answer"}}]}})).await;
-        send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"unrelated microphone transcript"},"outputTranscription":{"text":"late answer"},"turnComplete":true}})).await;
         wait_listening(&owner).await;
+        assert_retired(&mut ws).await;
+        // The reload is applied by the next connection, not a speculative one.
+        assert!(
+            timeout(Duration::from_millis(80), listener.accept())
+                .await
+                .is_err()
+        );
+        owner.command("follow up".into()).await.unwrap();
         let (_next, setup) = live_setup(&listener).await;
         let prefix = setup["systemInstruction"].to_string();
         assert!(prefix.contains("new reference") && !prefix.contains("old reference"));
@@ -2050,19 +2055,6 @@ async fn owner_memory_reload_preserves_the_late_turn_once_with_empty_or_nonempty
         assert_eq!(
             prefix.matches("earlier answer").count(),
             usize::from(earlier)
-        );
-        assert!(
-            timeout(Duration::from_secs(3), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .is_close()
-        );
-        assert!(
-            timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
         );
         owner.stop().await.unwrap();
     }
@@ -2562,7 +2554,7 @@ async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
     tokio::time::resume();
-    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    assert_retired(&mut ws).await;
     assert_eq!(io.captures.load(Ordering::Relaxed), captures);
     assert_eq!(io.scenes.lock().unwrap().len(), paints);
     owner.stop().await.unwrap();
@@ -2605,7 +2597,7 @@ async fn finishing_a_turn_clears_the_held_pointer_on_the_retained_socket() {
     .await
     .unwrap();
     assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
-    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    assert_retired(&mut ws).await;
     owner.stop().await.unwrap();
 }
 
@@ -2683,6 +2675,26 @@ async fn external_f8_cannot_take_over_pointing_and_escape_still_stops_a_hold() {
     }
 }
 
+/// Guide turns end on `turnComplete` and keep their socket; `finish` retires it.
+fn guide() -> ControlConfig {
+    ControlConfig {
+        task_kind: deskdive::control::TaskKind::Guide,
+        ..support::config()
+    }
+}
+
+/// The next thing on a finished task's socket is its close: no tool response,
+/// audio or screenshot may follow `finish`.
+async fn assert_retired(socket: &mut Socket) {
+    let next = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .expect("finished socket stayed open");
+    assert!(
+        matches!(next, None | Some(Ok(Message::Close(_)))),
+        "{next:?}"
+    );
+}
+
 async fn wait_listening(handle: &ControlHandle) {
     timeout(Duration::from_secs(3), async {
         loop {
@@ -2700,21 +2712,29 @@ async fn wait_listening(handle: &ControlHandle) {
 
 #[tokio::test]
 async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausing() {
-    let (listener, io, handle) = routed_live().await;
+    let (listener, io, handle) = routed_live_with_config(guide()).await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert!(
         receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
     );
     assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
-    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
-    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"stray","name":"text","args":{"text":"unprompted"}}]}})).await;
+    let captures = io.captures.load(std::sync::atomic::Ordering::Relaxed);
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[{"id":"stray","name":"observe","args":{}}]}}),
+    )
+    .await;
     let closed = timeout(Duration::from_secs(3), ws.next()).await.unwrap();
     assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
     assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(
+        io.captures.load(std::sync::atomic::Ordering::Relaxed),
+        captures
+    );
     assert_eq!(
         handle.status().await.unwrap().state,
         SessionState::Listening
@@ -2737,7 +2757,7 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
 #[tokio::test]
 async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn() {
     for interrupted in [false, true] {
-        let (listener, io, handle) = routed_live().await;
+        let (listener, _io, handle) = routed_live_with_config(guide()).await;
         handle.command("describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
         assert!(
@@ -2745,7 +2765,6 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
                 .is_object()
         );
         assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
-        send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
         send(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
         wait_listening(&handle).await;
 
@@ -2774,21 +2793,76 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
                 .is_object()
         );
         assert!(receive(&mut next).await["realtimeInput"]["text"].is_string());
-        block_action(&io, &mut next).await;
-        let token = io.tokens.lock().unwrap()[0].clone();
-        send(&mut next, json!({"toolCallCancellation":{"ids":["job"]}})).await;
-        timeout(Duration::from_secs(2), token.cancelled())
-            .await
-            .expect("active call was not withdrawn");
-        assert!(io.applied.lock().unwrap().is_empty());
         handle.stop().await.unwrap();
     }
 }
 
 #[tokio::test]
+async fn tool_withdrawal_after_a_finished_task_reaches_the_next_socket() {
+    let (listener, io, handle) = routed_live().await;
+    handle.command("describe this screen".into()).await.unwrap();
+    let (mut old, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut old).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
+    assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
+    send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
+    wait_listening(&handle).await;
+    assert_retired(&mut old).await;
+
+    handle.command("continue the task".into()).await.unwrap();
+    let (mut next, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut next).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
+    assert!(receive(&mut next).await["realtimeInput"]["text"].is_string());
+    block_action(&io, &mut next).await;
+    let token = io.tokens.lock().unwrap()[0].clone();
+    send(&mut next, json!({"toolCallCancellation":{"ids":["job"]}})).await;
+    timeout(Duration::from_secs(2), token.cancelled())
+        .await
+        .expect("active call was not withdrawn");
+    assert!(io.applied.lock().unwrap().is_empty());
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn speech_after_finish_opens_a_fresh_socket_with_the_onset() {
+    let (listener, io, handle) = routed_live().await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![2048; 4800]).unwrap();
+    let (mut ws, _) = handshake(&listener).await;
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    commit_utterance(&mut ws, &handle, "first question").await;
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"first answer"}}]}})).await;
+    wait_listening(&handle).await;
+    assert_retired(&mut ws).await;
+
+    mic.unbounded_send(vec![0; 4800]).unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    mic.unbounded_send(vec![3000; 4800]).unwrap();
+    let (mut fresh, setup) = live_setup(&listener).await;
+    let instructions = setup["systemInstruction"].to_string();
+    for line in ["first question", "first answer"] {
+        assert_eq!(instructions.matches(line).count(), 1, "{instructions}");
+    }
+    let onset = receive(&mut fresh).await;
+    let data = STANDARD
+        .decode(onset["realtimeInput"]["audio"]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(data.ends_with(&3000_i16.to_le_bytes().repeat(4800)));
+    commit_utterance(&mut fresh, &handle, "second question").await;
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
     for passive in [true, false] {
-        let (listener, _io, handle) = routed_live().await;
+        let (listener, _io, handle) = routed_live_with_config(guide()).await;
         handle.command("Describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
         assert!(
@@ -2796,7 +2870,6 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
                 .is_object()
         );
         assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
-        send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
         send(&mut old, json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
         wait_listening(&handle).await;
 
@@ -2831,7 +2904,6 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
                 receive(&mut old).await["realtimeInput"]["text"],
                 "extra turn"
             );
-            send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"late answer"}}]}})).await;
             send(&mut old, json!({"serverContent":{"inputTranscription":{"text":"background speech"},"outputTranscription":{"text":"late answer"},"turnComplete":true}})).await;
             wait_listening(&handle).await;
             let (retry, setup) = live_setup(&listener).await;
@@ -2864,7 +2936,7 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
 
 #[tokio::test]
 async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
-    let (listener, io, handle) = routed_live().await;
+    let (listener, io, handle) = routed_live_with_config(guide()).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send(vec![2048; 4800]).unwrap();
     let (mut ws, _) = handshake(&listener).await;
@@ -2876,7 +2948,6 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         json!({"serverContent":{"outputTranscription":{"text":"first answer"}}}),
     )
     .await;
-    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end1","name":"finish","args":{"status":"completed","summary":"first answer"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
     assert!(handle.status().await.unwrap().generation_id > first.generation_id);
@@ -2898,7 +2969,6 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         json!({"serverContent":{"outputTranscription":{"text":"second answer"}}}),
     )
     .await;
-    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"second answer"}}]}})).await;
     send(
         &mut ws,
         json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}}),
@@ -3013,14 +3083,13 @@ async fn initial_memory_snapshot_is_not_read_again_on_reopen() {
 
 #[tokio::test]
 async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_command() {
-    let (listener, _io, handle) = routed_live().await;
+    let (listener, _io, handle) = routed_live_with_config(guide()).await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert!(
         receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
     );
     assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
-    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"The editor is open"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"outputTranscription":{"text":"The editor is open"},"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
@@ -3067,5 +3136,31 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
         receive(&mut new).await["realtimeInput"]["text"],
         "Start a new description"
     );
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn activity_end_speech_is_submitted_on_a_fresh_socket() {
+    let (listener, io, handle) = routed_live().await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![2048; 4800]).unwrap();
+    let (mut ws, _) = handshake(&listener).await;
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    send(
+        &mut ws,
+        json!({"serverContent":{"inputTranscription":{"text":"open settings"}}}),
+    )
+    .await;
+    send(&mut ws, json!({"voiceActivity":{"type":"ACTIVITY_END"}})).await;
+    let (mut fresh, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut fresh).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+            .is_object()
+    );
+    assert_eq!(
+        receive(&mut fresh).await["realtimeInput"]["text"],
+        "open settings"
+    );
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Running);
     handle.stop().await.unwrap();
 }
