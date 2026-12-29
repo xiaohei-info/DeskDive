@@ -1035,24 +1035,133 @@ fn unique_window_in_list(list: &CFArray, pid: i32, frame: CGRect) -> Option<u32>
     found
 }
 
+#[derive(Clone, Debug)]
+struct QuartzCandidate {
+    pid: i32,
+    id: u32,
+    layer: i32,
+    alpha: Option<f64>,
+    rect: CGRect,
+    owner: Option<String>,
+}
+
+fn resolve_quartz_identity(
+    pid: i32,
+    self_pid: i32,
+    frame: CGRect,
+    selected_layer0: Option<(i32, u32, CGRect, Option<String>)>,
+    windows: &[QuartzCandidate],
+) -> Option<(String, u32)> {
+    if pid <= 0 || pid == self_pid || frame.is_empty() {
+        return None;
+    }
+    let unique_visible = |elevated_only: bool| -> Option<(Option<String>, u32)> {
+        let mut found: Option<(Option<String>, u32)> = None;
+        for w in windows {
+            if w.pid != pid
+                || w.id == 0
+                || (elevated_only && w.layer <= 0)
+                || !w.alpha.is_some_and(|a| a > 0.0)
+                || !unsafe { CGRectEqualToRect(w.rect, frame) }
+            {
+                continue;
+            }
+            if found.replace((w.owner.clone(), w.id)).is_some() {
+                return None;
+            }
+        }
+        found
+    };
+    if let Some((sel_pid, sel_id, sel_rect, sel_owner)) = selected_layer0
+        && sel_pid == pid
+    {
+        if unsafe { CGRectEqualToRect(sel_rect, frame) } {
+            let owner = sel_owner.filter(|s| !s.trim().is_empty())?;
+            return Some((owner, sel_id));
+        }
+        // Same-process auxiliary windows (such as browser omnibox suggestion popups)
+        // can appear in front of the focused main window at layer 0. Fall back to
+        // resolving the exact visible AXFocusedWindow frame within the verified front PID.
+        let (owner, id) = unique_visible(false)?;
+        let owner = owner.or(sel_owner).filter(|s| !s.trim().is_empty())?;
+        return Some((owner, id));
+    }
+    // Elevated floating/panel apps (such as Spotlight, Raycast, or accessory
+    // popovers) hold AX focus at layer > 0 while a different app owns the
+    // layer-0 window behind them. Match only a unique visible elevated window
+    // owned by the verified AXFocusedApplication PID, never a background layer-0 window.
+    let (owner, id) = unique_visible(true)?;
+    let owner = owner.filter(|s| !s.trim().is_empty())?;
+    Some((owner, id))
+}
+
+fn quartz_candidates_for_pid(list: &CFArray, pid: i32) -> Vec<QuartzCandidate> {
+    let mut out = Vec::new();
+    for dict in list {
+        unsafe {
+            let owner_pid = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
+            if owner_pid.is_null() || msg!(owner_pid, c"intValue", i32) != pid {
+                continue;
+            }
+            let layer_ref = CFDictionaryGetValue(*dict, window::kCGWindowLayer.cast());
+            if layer_ref.is_null() || CFGetTypeID(layer_ref) != CFNumberGetTypeID() {
+                continue;
+            }
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            let number = CFDictionaryGetValue(*dict, window::kCGWindowNumber.cast());
+            if number.is_null() {
+                continue;
+            }
+            let owner = {
+                let s = CFDictionaryGetValue(*dict, window::kCGWindowOwnerName.cast());
+                if !s.is_null() && CFGetTypeID(s) == CFStringGetTypeID() {
+                    let text = msg!(s, c"UTF8String", *const c_char);
+                    if !text.is_null() {
+                        CStr::from_ptr(text)
+                            .to_str()
+                            .ok()
+                            .filter(|t| {
+                                t.len() == msg!(s, c"lengthOfBytesUsingEncoding:", usize, usize => 4)
+                            })
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            out.push(QuartzCandidate {
+                pid,
+                id: msg!(number, c"unsignedIntValue", u32),
+                layer: msg!(layer_ref, c"intValue", i32),
+                alpha: window_alpha(*dict),
+                rect,
+                owner,
+            });
+        }
+    }
+    out
+}
+
 pub(super) fn quartz_identity(pid: i32, frame: CGRect) -> Option<(String, u32)> {
     let _pool = Pool::new();
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
-    let selected = window_in_list(&list, &[], &[], None, true)?;
-    if selected.pid != pid {
-        return None;
-    }
-    if unsafe { CGRectEqualToRect(selected.rect, frame) } {
-        return Some((selected.owner?, selected.id));
-    }
-    // Same-process auxiliary windows (such as browser omnibox suggestion popups)
-    // can appear in front of the focused main window at layer 0. Fall back to
-    // resolving the exact AXFocusedWindow frame within the verified front PID.
-    let id = unique_window_in_list(&list, pid, frame)?;
-    Some((selected.owner?, id))
+    let selected = window_in_list(&list, &[], &[], None, true)
+        .map(|w| (w.pid, w.id, w.rect, w.owner));
+    let candidates = quartz_candidates_for_pid(&list, pid);
+    resolve_quartz_identity(
+        pid,
+        std::process::id() as i32,
+        frame,
+        selected,
+        &candidates,
+    )
 }
 
 fn window_alpha(dict: CFRef) -> Option<f64> {
@@ -2188,5 +2297,157 @@ mod tests {
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
         }
+    }
+
+    #[test]
+    fn quartz_identity_resolves_elevated_panels_and_rejects_background_or_hidden_windows() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let main_rect = rect(0., 33., 1440., 867.);
+        let popup_rect = rect(100., 80., 600., 300.);
+        let spotlight_rect = rect(380., 180., 680., 56.);
+        let chrome_selected = Some((100, 1001, main_rect, Some("Google Chrome".into())));
+
+        // 1. Frontmost layer-0 exact match succeeds.
+        assert_eq!(
+            resolve_quartz_identity(100, 999, main_rect, chrome_selected.clone(), &[]),
+            Some(("Google Chrome".into(), 1001))
+        );
+
+        // 2. Same-process auxiliary popup in front of main window resolves visible main
+        //    frame and ignores an invisible (alpha=0) duplicate helper window.
+        let chrome_candidates = vec![
+            QuartzCandidate {
+                pid: 100,
+                id: 1002,
+                layer: 0,
+                alpha: Some(1.0),
+                rect: popup_rect,
+                owner: Some("Google Chrome".into()),
+            },
+            QuartzCandidate {
+                pid: 100,
+                id: 1003,
+                layer: 0,
+                alpha: Some(0.0),
+                rect: popup_rect,
+                owner: Some("Google Chrome".into()),
+            },
+        ];
+        assert_eq!(
+            resolve_quartz_identity(
+                100,
+                999,
+                popup_rect,
+                chrome_selected.clone(),
+                &chrome_candidates,
+            ),
+            Some(("Google Chrome".into(), 1002))
+        );
+
+        // 3. Elevated panel app (e.g. Spotlight at layer 23) focused over another app's
+        //    layer-0 window resolves its unique visible elevated window.
+        let spotlight_candidates = vec![QuartzCandidate {
+            pid: 612,
+            id: 2301,
+            layer: 23,
+            alpha: Some(1.0),
+            rect: spotlight_rect,
+            owner: Some("Spotlight".into()),
+        }];
+        assert_eq!(
+            resolve_quartz_identity(
+                612,
+                999,
+                spotlight_rect,
+                chrome_selected.clone(),
+                &spotlight_candidates,
+            ),
+            Some(("Spotlight".into(), 2301))
+        );
+        // Also works when no layer-0 window exists at all (e.g. empty desktop + Spotlight).
+        assert_eq!(
+            resolve_quartz_identity(612, 999, spotlight_rect, None, &spotlight_candidates),
+            Some(("Spotlight".into(), 2301))
+        );
+
+        // 4. Background layer-0 window of a different PID is strictly rejected.
+        let background_layer0 = vec![QuartzCandidate {
+            pid: 200,
+            id: 2001,
+            layer: 0,
+            alpha: Some(1.0),
+            rect: main_rect,
+            owner: Some("Finder".into()),
+        }];
+        assert_eq!(
+            resolve_quartz_identity(200, 999, main_rect, chrome_selected.clone(), &background_layer0),
+            None
+        );
+
+        // 5. Invisible elevated helper (alpha=0), own-process window, and ambiguous
+        //    duplicate elevated windows are all rejected.
+        let hidden_elevated = vec![QuartzCandidate {
+            pid: 612,
+            id: 2302,
+            layer: 23,
+            alpha: Some(0.0),
+            rect: spotlight_rect,
+            owner: Some("Spotlight".into()),
+        }];
+        assert_eq!(
+            resolve_quartz_identity(
+                612,
+                999,
+                spotlight_rect,
+                chrome_selected.clone(),
+                &hidden_elevated,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_quartz_identity(
+                999,
+                999,
+                spotlight_rect,
+                chrome_selected.clone(),
+                &[QuartzCandidate {
+                    pid: 999,
+                    id: 9991,
+                    layer: 23,
+                    alpha: Some(1.0),
+                    rect: spotlight_rect,
+                    owner: Some("DeskDive".into()),
+                }],
+            ),
+            None
+        );
+        let ambiguous_elevated = vec![
+            QuartzCandidate {
+                pid: 612,
+                id: 2301,
+                layer: 23,
+                alpha: Some(1.0),
+                rect: spotlight_rect,
+                owner: Some("Spotlight".into()),
+            },
+            QuartzCandidate {
+                pid: 612,
+                id: 2303,
+                layer: 23,
+                alpha: Some(1.0),
+                rect: spotlight_rect,
+                owner: Some("Spotlight".into()),
+            },
+        ];
+        assert_eq!(
+            resolve_quartz_identity(
+                612,
+                999,
+                spotlight_rect,
+                chrome_selected,
+                &ambiguous_elevated,
+            ),
+            None
+        );
     }
 }

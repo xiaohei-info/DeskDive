@@ -519,15 +519,45 @@ impl OwnedCF {
             .inspect_err(ax_failure("focused_application"))
     }
 
+    fn same_pid_window(&self, app: &OwnedCF, pid: i32) -> Result<Self, ProtectedEntryReason> {
+        match app.attribute(c"AXFocusedWindow") {
+            Ok(Some(raw)) => {
+                let window = raw.element().inspect_err(ax_failure("focused_window"))?;
+                if window.pid().inspect_err(ax_failure("window_pid"))? != pid {
+                    return Err(QueryFailed).inspect_err(ax_failure("window_owner"));
+                }
+                return Ok(window);
+            }
+            Ok(None) | Err(ProtectedEntryReason::Unsupported) => {}
+            Err(reason) => return Err(reason).inspect_err(ax_failure("focused_window")),
+        }
+        // Floating panels, sheets, and accessory apps (such as Spotlight) can omit
+        // AXFocusedWindow while still exposing AXMainWindow or AXFocusedUIElement.AXWindow
+        // within the same verified process.
+        if let Ok(Some(raw)) = app.attribute(c"AXMainWindow") {
+            let window = raw.element().inspect_err(ax_failure("main_window"))?;
+            if window.pid().inspect_err(ax_failure("window_pid"))? == pid {
+                return Ok(window);
+            }
+        }
+        for source in [self, app] {
+            if let Ok(Some(raw_ctrl)) = source.attribute(c"AXFocusedUIElement")
+                && let Ok(ctrl) = raw_ctrl.element()
+                && ctrl.pid().is_ok_and(|control_pid| control_pid == pid)
+                && let Ok(Some(raw_win)) = ctrl.attribute(c"AXWindow")
+                && let Ok(window) = raw_win.element()
+                && window.pid().is_ok_and(|win_pid| win_pid == pid)
+            {
+                return Ok(window);
+            }
+        }
+        Err(QueryFailed).inspect_err(ax_failure("focused_window"))
+    }
+
     fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
         let app = self.focused_application()?;
         let pid = app.pid().inspect_err(ax_failure("application_pid"))?;
-        let window = app
-            .required_element(c"AXFocusedWindow")
-            .inspect_err(ax_failure("focused_window"))?;
-        if window.pid().inspect_err(ax_failure("window_pid"))? != pid {
-            return Err(QueryFailed).inspect_err(ax_failure("window_owner"));
-        }
+        let window = self.same_pid_window(&app, pid)?;
         let (application, window_id) = window
             .quartz_identity(pid)
             .inspect_err(ax_failure("quartz_identity"))?;

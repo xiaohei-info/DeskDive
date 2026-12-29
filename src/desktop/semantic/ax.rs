@@ -123,15 +123,14 @@ pub(in crate::desktop) async fn text_entry(
             (evidence, Some(window))
         }
         Ok(Err(reason)) => {
-            let evidence = reason.evidence();
-            if evidence == TextEntryEvidence::Unavailable {
+            if reason.evidence() == TextEntryEvidence::Unavailable {
                 tracing::warn!(
                     stage = "entry_probe",
                     ?reason,
                     "AX text_entry unavailable after verification"
                 );
             }
-            (evidence, None)
+            (reason.evidence(), None)
         }
         Err(error) => {
             tracing::warn!(stage = "worker", %error, "AX text_entry worker failed");
