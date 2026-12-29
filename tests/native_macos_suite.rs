@@ -363,6 +363,9 @@ fn only_proven_transparent_foreign_auxiliaries_can_be_checked_through() {
     let verify = function_body(MAC_DRIVER, "fn preflight_target<'a>(");
     assert!(verify.contains("ax_worker::confirm_hit("));
     assert!(verify.contains("ax_quartz_hit_unverified"));
+    // Keys and text have no anchor. They prove focus instead of a hit.
+    assert!(verify.contains("target.anchor.is_none()"));
+    assert!(verify.contains("ax_worker::confirm_focus("));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1696,8 +1699,8 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     assert!(ax.contains("static SNAPSHOT: Mutex<()>"));
     assert!(ax.contains("static ENTRY: Mutex<()>"));
     let worker = include_str!("../src/desktop/macos/ax_worker.rs");
-    let native = function_body(worker, "async fn native<");
-    assert!(native.contains(".try_lock()"));
+    assert!(function_body(worker, "async fn native<").contains(".try_lock()"));
+    let native = function_body(worker, "async fn run<");
     assert!(native.contains("std::thread::Builder::new()"));
     assert!(!native.contains("spawn_blocking"));
     let (query, rest) = native.split_once("let sample = query();").unwrap();
@@ -1705,12 +1708,17 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     assert!(rest.find("drop(guard)").unwrap() < rest.find("reply.send(sample)").unwrap());
     assert!(function_body(ax, "fn snapshot<'a>(").contains("native(&SNAPSHOT,"));
     assert!(function_body(ax, "fn snapshot<'a>(").contains("retry_snapshot("));
-    assert!(function_body(ax, "fn focused_entry(").contains("native(&ENTRY,"));
+    assert!(function_body(ax, "fn focused_entry(").contains("queued(&ENTRY,"));
     assert!(!function_body(ax, "fn focused_entry(").contains("retry_snapshot("));
     let entry = function_body(ax, "async fn text_entry(");
     assert!(!entry.contains("retry_snapshot("));
-    assert!(entry.contains(".run(STATELESS_TIMEOUT,"));
-    assert!(entry.contains("native(&ENTRY,"));
+    assert!(entry.contains(".run_queued(STATELESS_TIMEOUT,"));
+    assert!(entry.contains("queued(&ENTRY,"));
+    let message = function_body(MAC_DRIVER, "fn copy_attribute(");
+    assert!(
+        message.find("ax_worker::in_time()").unwrap()
+            < message.find("AXUIElementCopyAttributeValue(").unwrap()
+    );
     assert!(entry.contains("(TextEntryEvidence::Unavailable, None)"));
     assert!(entry.contains("(reason.evidence(), None)"));
 }
@@ -1840,6 +1848,43 @@ async fn ax_retry_deadline_includes_both_attempts_and_cancellable_delay() {
 }
 
 #[tokio::test]
+async fn an_abandoned_slow_query_frees_the_entry_slot_for_a_queued_probe() {
+    use ax_worker::{in_time, native, queued};
+    use std::time::Duration;
+    use subprocess::HelperKind::SemanticEntry;
+    use tokio::{
+        sync::Mutex,
+        time::{Instant, timeout},
+    };
+    static ENTRY: Mutex<()> = Mutex::const_new(());
+    let start = Instant::now();
+    // A slow application: 40 messages of 50 ms are two seconds of work.
+    let slow = queued(&ENTRY, SemanticEntry, || {
+        for _ in 0..40 {
+            if !in_time() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    });
+    assert!(timeout(Duration::from_millis(20), slow).await.is_err());
+    // The abandoned thread still owns the slot, so failing fast reports busy.
+    assert!(native(&ENTRY, SemanticEntry, || Ok(())).await.is_err());
+    // A caller that gives up while queued never starts its query.
+    let dropped = queued(&ENTRY, SemanticEntry, || -> Result<(), _> {
+        panic!("abandoned in the queue")
+    });
+    assert!(timeout(Duration::from_millis(20), dropped).await.is_err());
+    assert!(
+        queued(&ENTRY, SemanticEntry, || Ok(in_time()))
+            .await
+            .unwrap()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn cancelled_ax_snapshot_keeps_the_native_slot_and_entry_stays_single_shot() {
     use ax_worker::native;
     use subprocess::HelperKind::{SemanticEntry, SemanticSnapshot};
@@ -1913,9 +1958,7 @@ fn exclusion_proof_uses_all_native_windows_and_full_source_before_publication() 
     assert!(!first.contains("driver.capture(bounds)") && !first.contains("driver.capture_scaled("));
     let (capture, _) = second.split_once("coverage(&after)?;").unwrap();
     assert!(capture.contains("driver.capture_scaled(bounds, output)"));
-    assert!(
-        capture.contains("driver.active_window(apps)") || capture.contains(".active_window(apps)")
-    );
+    assert!(first.contains("driver.active_window(apps)") && capture.contains("focused_or_front()"));
     assert!(capture.contains("semantic::app_excluded"));
     // Workers cannot publish late after cancellation. Only foreground callers
     // commit the result of a successful capture to the sequence and history.

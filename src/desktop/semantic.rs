@@ -765,6 +765,12 @@ impl Capacity {
             .clone()
             .try_lock_owned()
             .map_err(|_| DesktopError::Unavailable("Semantic helper busy".into()))?;
+        Self::ready(slot)
+    }
+
+    fn ready(
+        slot: tokio::sync::OwnedMutexGuard<RestartBackoff>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<RestartBackoff>, DesktopError> {
         if !slot.ready(Instant::now()) {
             return Err(DesktopError::Unavailable(
                 "Semantic helper restarting".into(),
@@ -778,8 +784,29 @@ impl Capacity {
         timeout: Duration,
         query: impl FnOnce() -> BoxFuture<'a, Result<T, DesktopError>>,
     ) -> Result<T, DesktopError> {
-        let mut health = self.reserve()?;
-        match tokio::time::timeout(timeout, query()).await {
+        Self::supervise(self.reserve()?, Instant::now() + timeout, query).await
+    }
+
+    /// Wait for a concurrent caller within this call's own deadline.
+    #[cfg(any(target_os = "macos", test))]
+    async fn run_queued<'a, T>(
+        &self,
+        timeout: Duration,
+        query: impl FnOnce() -> BoxFuture<'a, Result<T, DesktopError>>,
+    ) -> Result<T, DesktopError> {
+        let deadline = Instant::now() + timeout;
+        let slot = tokio::time::timeout_at(deadline, self.0.clone().lock_owned())
+            .await
+            .map_err(|_| DesktopError::Unavailable("Semantic helper busy".into()))?;
+        Self::supervise(Self::ready(slot)?, deadline, query).await
+    }
+
+    async fn supervise<'a, T>(
+        mut health: tokio::sync::OwnedMutexGuard<RestartBackoff>,
+        deadline: Instant,
+        query: impl FnOnce() -> BoxFuture<'a, Result<T, DesktopError>>,
+    ) -> Result<T, DesktopError> {
+        match tokio::time::timeout_at(deadline, query()).await {
             Ok(Ok(result)) => {
                 health.healthy();
                 Ok(result)
@@ -1396,6 +1423,28 @@ mod tests {
         tokio::time::advance(STATELESS_TIMEOUT).await;
         assert!(coordinator.snapshot(BINDING, 8, &[], LIMITS).await.is_err());
         assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_entry_probes_queue_within_their_own_deadline() {
+        let slot = Capacity::default();
+        let probe = |ms| {
+            slot.run_queued(STATELESS_TIMEOUT, move || {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(())
+                })
+            })
+        };
+        let (a, b) = tokio::join!(probe(100), probe(100));
+        a.unwrap();
+        b.unwrap();
+        // Waiting spends the same budget. It never extends the deadline.
+        let start = Instant::now();
+        let (a, b) = tokio::join!(probe(200), probe(100));
+        a.unwrap();
+        assert!(b.is_err());
+        assert_eq!(start.elapsed(), STATELESS_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

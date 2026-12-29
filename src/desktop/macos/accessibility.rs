@@ -75,6 +75,13 @@ pub(in crate::desktop) fn entry()
     Ok((evidence, window))
 }
 
+pub(in crate::desktop) fn focused_window() -> Option<WindowIdentity> {
+    check_trust().ok()?;
+    let _pool = objc::Pool::new();
+    let (_, focus) = OwnedCF::system().ok()?.foreground().ok()?;
+    Some(window_identity(focus.pid, focus.window_id))
+}
+
 pub(in crate::desktop) fn root(
     screens: &[Screen],
 ) -> Result<(WindowIdentity, impl Element), ProtectedEntryReason> {

@@ -6,7 +6,7 @@ use crate::{
         TextEntryEvidence,
         macos::{
             accessibility,
-            ax_worker::{native, retry_snapshot},
+            ax_worker::{native, queued, retry_snapshot},
             protected::{self, ProtectedEntryReason},
             screens,
         },
@@ -27,6 +27,8 @@ struct Ax(Instant);
 // until it actually exits, even after cancellation, session teardown or timeout.
 // A permanently blocked AX call therefore costs one thread process-wide, never
 // a Tokio blocking-pool thread or a succession of abandoned replacement workers.
+// Two independent callers share ENTRY (text_entry and focused_entry), so they
+// queue within their own deadline instead of refusing each other.
 static SNAPSHOT: Mutex<()> = Mutex::const_new(());
 static ENTRY: Mutex<()> = Mutex::const_new(());
 static ACTION: Mutex<()> = Mutex::const_new(());
@@ -93,8 +95,8 @@ pub(in crate::desktop) async fn text_entry(
 ) -> (TextEntryEvidence, Option<WindowIdentity>) {
     static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
     let sample = sample_entry_with_retry(accessibility::check_trust, || {
-        DRIVER.run(STATELESS_TIMEOUT, || {
-            Box::pin(native(&ENTRY, HelperKind::SemanticEntry, || {
+        DRIVER.run_queued(STATELESS_TIMEOUT, || {
+            Box::pin(queued(&ENTRY, HelperKind::SemanticEntry, || {
                 Ok(checked_entry())
             }))
         })
@@ -250,7 +252,7 @@ impl SemanticProvider for Ax {
 
     fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
         let origin = self.0;
-        Box::pin(native(&ENTRY, HelperKind::SemanticEntry, move || {
+        Box::pin(queued(&ENTRY, HelperKind::SemanticEntry, move || {
             Ok(evidence(
                 origin.elapsed().as_micros() as u64,
                 checked_entry(),

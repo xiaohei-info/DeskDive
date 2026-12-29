@@ -1123,7 +1123,8 @@ fn quartz_candidates_for_pid(list: &CFArray, pid: i32) -> Vec<QuartzCandidate> {
                             .to_str()
                             .ok()
                             .filter(|t| {
-                                t.len() == msg!(s, c"lengthOfBytesUsingEncoding:", usize, usize => 4)
+                                t.len()
+                                    == msg!(s, c"lengthOfBytesUsingEncoding:", usize, usize => 4)
                             })
                             .map(str::to_owned)
                     } else {
@@ -1152,15 +1153,75 @@ pub(super) fn quartz_identity(pid: i32, frame: CGRect) -> Option<(String, u32)> 
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
-    let selected = window_in_list(&list, &[], &[], None, true)
-        .map(|w| (w.pid, w.id, w.rect, w.owner));
+    let selected =
+        window_in_list(&list, &[], &[], None, true).map(|w| (w.pid, w.id, w.rect, w.owner));
     let candidates = quartz_candidates_for_pid(&list, pid);
-    resolve_quartz_identity(
+    resolve_quartz_identity(pid, std::process::id() as i32, frame, selected, &candidates)
+}
+
+// Keyboard focus can sit where the layer-zero scan never looks: a launcher
+// panel above another application, or a sibling of the selected window. Accept
+// exactly what resolve_quartz_identity can return, so capture, entry checks and
+// preflight all name the same foreground.
+fn focused_candidate(
+    windows: Vec<QuartzCandidate>,
+    id: u32,
+    front_pid: Option<i32>,
+) -> Option<QuartzCandidate> {
+    windows.into_iter().find(|w| {
+        w.id == id
+            && w.pid as u32 != std::process::id()
+            && w.alpha.is_some_and(|a| a > 0.0)
+            && !w.rect.is_empty()
+            && (w.layer > 0 || front_pid == Some(w.pid))
+    })
+}
+
+fn focused_in_list(
+    list: &CFArray,
+    apps: &[String],
+    focus: &WindowIdentity,
+    front_pid: Option<i32>,
+) -> Option<QuartzWindow> {
+    let pid = focus
+        .process_id?
+        .try_into()
+        .ok()
+        .filter(|&pid: &i32| pid > 0)?;
+    let id = focus.id.parse().ok().filter(|&id: &u32| id > 0)?;
+    let window = focused_candidate(quartz_candidates_for_pid(list, pid), id, front_pid)?;
+    let identity = window_identity(pid, id);
+    if identity != *focus || semantic::app_excluded(apps, || identity.app.as_deref()) {
+        return None;
+    }
+    Some(QuartzWindow {
         pid,
-        std::process::id() as i32,
-        frame,
-        selected,
-        &candidates,
+        id,
+        rect: window.rect,
+        identity,
+        owner: window.owner,
+        title: String::new(),
+        // Quartz shows the window is there, not that it still has focus.
+        confirm_pid: true,
+    })
+}
+
+pub(super) fn focused_window(
+    screens: &[Screen],
+    apps: &[String],
+    focus: &WindowIdentity,
+    front: Option<&WindowIdentity>,
+) -> Option<WindowInfo> {
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let front = front.and_then(|w| w.process_id?.try_into().ok());
+    Some(
+        focused_in_list(&list, apps, focus, front)?
+            .metadata(screens)
+            .0,
     )
 }
 
@@ -1399,7 +1460,14 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> (CheckRe
         }
     }
     let apps = &privacy.excluded_apps;
-    let Some(selected) = window_in_list(&list, &displays, apps, None, false) else {
+    let front = window_in_list(&list, &displays, apps, None, false);
+    let focused = target
+        .evidence
+        .foreground
+        .as_ref()
+        .filter(|pin| front.as_ref().is_none_or(|w| w.identity != **pin))
+        .and_then(|pin| focused_in_list(&list, apps, pin, front.as_ref().map(|w| w.pid)));
+    let Some(selected) = focused.or(front) else {
         return reject(CheckResult::Unavailable, "foreground_unavailable");
     };
     let hit = point.and_then(|point| window_in_list(&list, &displays, apps, Some(point), false));
@@ -2300,6 +2368,42 @@ mod tests {
     }
 
     #[test]
+    fn capture_accepts_every_window_the_entry_probe_can_name() {
+        let window = |pid, id, layer, alpha, x| QuartzCandidate {
+            pid,
+            id,
+            layer,
+            alpha: Some(alpha),
+            rect: CGRect::new(&CGPoint::new(x, 0.), &CGSize::new(600., 80.)),
+            owner: Some("App".into()),
+        };
+        // (focused window, pid of the selected layer-zero window, accepted)
+        for (w, front, accepted) in [
+            (window(612, 1, 25, 1., 0.), Some(100), true), // launcher over a browser
+            (window(612, 1, 25, 1., 0.), None, true),      // launcher over an empty desktop
+            (window(100, 1, 0, 1., 0.), Some(100), true),  // sibling popup
+            (window(200, 1, 0, 1., 0.), Some(100), false), // background application
+            (window(612, 1, 25, 0., 0.), Some(100), false), // invisible helper
+        ] {
+            let selected = front.map(|pid| {
+                let other = window(pid, 9, 0, 1., 5.);
+                (pid, other.id, other.rect, other.owner)
+            });
+            let named =
+                resolve_quartz_identity(w.pid, 999, w.rect, selected, std::slice::from_ref(&w));
+            assert_eq!(named.is_some(), accepted, "{w:?}");
+            assert_eq!(
+                focused_candidate(vec![w.clone()], 1, front).is_some(),
+                accepted,
+                "{w:?}"
+            );
+            assert!(focused_candidate(vec![w], 2, front).is_none());
+        }
+        let own = window(std::process::id() as i32, 1, 25, 1., 0.);
+        assert!(focused_candidate(vec![own], 1, None).is_none());
+    }
+
+    #[test]
     fn quartz_identity_resolves_elevated_panels_and_rejects_background_or_hidden_windows() {
         let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
         let main_rect = rect(0., 33., 1440., 867.);
@@ -2380,7 +2484,13 @@ mod tests {
             owner: Some("Finder".into()),
         }];
         assert_eq!(
-            resolve_quartz_identity(200, 999, main_rect, chrome_selected.clone(), &background_layer0),
+            resolve_quartz_identity(
+                200,
+                999,
+                main_rect,
+                chrome_selected.clone(),
+                &background_layer0
+            ),
             None
         );
 

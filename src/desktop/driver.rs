@@ -323,6 +323,15 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
         &self,
         apps: &[String],
     ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError>;
+    /// Describe the window an entry probe found focused when `active_window`
+    /// selects another one. None unless that window can really hold focus.
+    fn focused_window(
+        &self,
+        _focus: &WindowIdentity,
+        _front: Option<&WindowIdentity>,
+    ) -> Option<WindowInfo> {
+        None
+    }
     fn hit_test(
         &self,
         _anchor: (i32, i32),
@@ -624,7 +633,17 @@ impl DesktopCore {
             && probe.window.is_some()
             && probe.window.as_ref() != window
         {
-            return Err(DesktopError::Cancelled);
+            // Nobody cancelled anything. Reporting that would drop the rest of
+            // the block and fail control as if the user had stepped in.
+            let ids = |w: Option<&WindowIdentity>| w.map(|w| (w.process_id, w.id.clone()));
+            tracing::warn!(
+                focused = ?ids(probe.window.as_ref()),
+                foreground = ?ids(window),
+                "Capture foreground does not match the focused window"
+            );
+            return Err(DesktopError::Unavailable(
+                "Foreground changed during capture".into(),
+            ));
         }
         let mut state = self.visibility.lock().unwrap();
         let revision = state.current.revision;
@@ -868,7 +887,18 @@ fn capture_frame(
     let core = driver.core();
     let privacy = core.privacy();
     let apps = &privacy.excluded_apps;
-    let before = driver.active_window(apps)?;
+    let focus = entry
+        .filter(|e| matches!(e.sample.state, EntryState::Clear | EntryState::UnknownFocus))
+        .and_then(|e| e.window.as_ref());
+    let focused_or_front = || -> Result<_, DesktopError> {
+        let front = driver.active_window(apps)?;
+        let id = front.as_ref().map(|(_, id)| id);
+        let focused = focus
+            .filter(|focus| id != Some(*focus))
+            .and_then(|focus| Some((driver.focused_window(focus, id)?, focus.clone())));
+        Ok(focused.or(front))
+    };
+    let before = focused_or_front()?;
     core.admit_capture(
         driver.binding().reference,
         before.as_ref().map(|(_, w)| w),
@@ -952,7 +982,7 @@ fn capture_frame(
         return Err(DesktopError::Cancelled);
     }
     let frame = driver.capture_scaled(bounds, output)?;
-    let after = driver.active_window(apps)?;
+    let after = focused_or_front()?;
     coverage(&after)?;
     let (active_window, identity, geometry) = foreground(after);
     if before != identity || before_geometry != geometry {
@@ -2196,6 +2226,7 @@ mod tests {
         during_capture: Option<CaptureHook>,
         native_pending: Arc<AtomicBool>,
         retirements: Arc<AtomicU64>,
+        focused: Option<WindowInfo>,
     }
 
     impl Driver for RecordedDriver {
@@ -2265,6 +2296,13 @@ mod tests {
             apps: &[String],
         ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
             self.desktop.active_window(apps)
+        }
+        fn focused_window(
+            &self,
+            focus: &WindowIdentity,
+            _: Option<&WindowIdentity>,
+        ) -> Option<WindowInfo> {
+            self.focused.clone().filter(|w| w.id == focus.id)
         }
         fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
             Ok(None)
@@ -2361,6 +2399,59 @@ mod tests {
         entry.sample.sampled_mono_us = 5;
         check(&entry).unwrap();
         driver.observe(Default::default()).await.unwrap();
+    }
+
+    #[test]
+    fn a_focused_panel_is_the_foreground_and_never_a_cancellation() {
+        let mut driver = RecordedDriver::default();
+        let (front, _) = driver.active_window(&[]).unwrap().unwrap();
+        let panel = WindowInfo {
+            id: "panel".into(),
+            app: Some("com.example.Launcher".into()),
+            ..front
+        };
+        let focus = WindowIdentity {
+            process_id: Some(612),
+            ..WindowIdentity::from(&panel)
+        };
+        let entry = |window: &WindowIdentity, state| EntryEvidence {
+            window: Some(window.clone()),
+            sample: crate::control::EntryEvidenceRef {
+                source: ProtectionLedger::trusted_source(None),
+                state,
+                reason: None,
+                sampled_mono_us: 1,
+            },
+        };
+        let clear = entry(&focus, EntryState::Clear);
+        // The window really is gone: a one-off refusal, not a user cancel.
+        assert!(matches!(
+            capture_frame(&driver, Default::default(), Some(&clear)),
+            Err(DesktopError::Unavailable(_))
+        ));
+        assert!(driver.capture_start.get().is_none());
+        // While the panel stays open, every capture must keep succeeding.
+        driver.focused = Some(panel);
+        for _ in 0..3 {
+            let sample = capture_frame(&driver, Default::default(), Some(&clear)).unwrap();
+            assert_eq!(sample.identity.as_ref(), Some(&focus));
+            driver
+                .core()
+                .admit_capture(
+                    driver.binding().reference,
+                    sample.identity.as_ref(),
+                    Some(&clear),
+                )
+                .unwrap();
+        }
+        // A protected field in the panel still blocks before any pixels.
+        let protected = entry(&focus, EntryState::Protected);
+        assert!(matches!(
+            capture_frame(&driver, Default::default(), Some(&protected)),
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::ProtectedEntry
+            ))
+        ));
     }
 
     #[tokio::test]

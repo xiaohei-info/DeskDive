@@ -1,11 +1,24 @@
 //! Keep blocking AX calls off both the capture pool and the async executor.
 use super::{CheckResult, DesktopError, protected::ProtectedEntryReason};
 use crate::subprocess::{HelperKind, STATELESS_TIMEOUT};
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::{Mutex, MutexGuard, oneshot},
     time::{Instant, sleep, timeout_at},
 };
+
+thread_local! {
+    static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// One query sends dozens of AX messages, each with its own 150 ms timeout.
+/// Check this before every message, or a slow application keeps the worker
+/// for seconds after its caller has given up.
+pub(crate) fn in_time() -> bool {
+    DEADLINE
+        .get()
+        .is_none_or(|deadline| std::time::Instant::now() < deadline)
+}
 
 // This is the escalation boundary for a supervised SemanticSnapshot / SemanticEntry
 // helper if the Aqua permanent-hang test fails. No CF objects cross this boundary.
@@ -17,10 +30,29 @@ pub(crate) async fn native<T: Send + 'static>(
     let guard = slot
         .try_lock()
         .map_err(|_| DesktopError::Unavailable("AX worker busy".into()))?;
+    run(guard, kind, query).await
+}
+
+/// Wait for the slot instead of failing. The caller must bound this future.
+/// Dropping it while it is queued starts no thread.
+pub(crate) async fn queued<T: Send + 'static>(
+    slot: &'static Mutex<()>,
+    kind: HelperKind,
+    query: impl FnOnce() -> Result<T, DesktopError> + Send + 'static,
+) -> Result<T, DesktopError> {
+    run(slot.lock().await, kind, query).await
+}
+
+async fn run<T: Send + 'static>(
+    guard: MutexGuard<'static, ()>,
+    kind: HelperKind,
+    query: impl FnOnce() -> Result<T, DesktopError> + Send + 'static,
+) -> Result<T, DesktopError> {
     let (reply, result) = oneshot::channel();
     std::thread::Builder::new()
         .name(format!("AX {kind:?}"))
         .spawn(move || {
+            DEADLINE.set(Some(std::time::Instant::now() + STATELESS_TIMEOUT));
             let sample = query();
             drop(guard);
             let _ = reply.send(sample);
@@ -38,7 +70,7 @@ async fn focus_sample<T: Send + 'static>(
 ) -> Option<T> {
     static FOCUS: Mutex<()> = Mutex::const_new(());
     let deadline = Instant::now() + Duration::from_millis(150);
-    let task = native(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
+    let task = queued(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
     let sample = timeout_at(deadline, task).await.ok()?.ok()??;
     (Instant::now() < deadline).then_some(sample)
 }
@@ -68,6 +100,16 @@ pub(super) async fn confirm_hit(
     if expected.pid <= 0 || expected.pid as u32 == std::process::id() || expected.window == 0 {
         return CheckResult::Unavailable;
     }
+    confirm_focus(expected, ax, quartz).await
+}
+
+/// The same proof for a target without a press point: AX must name the pinned
+/// window as focused before Quartz samples again.
+pub(super) async fn confirm_focus<T: Eq + Send + 'static>(
+    expected: T,
+    ax: impl FnOnce() -> Option<T> + Send + 'static,
+    quartz: impl FnOnce() -> CheckResult + Send + 'static,
+) -> CheckResult {
     focus_sample(move || {
         if ax()? != expected {
             return Some(CheckResult::Changed);
@@ -163,6 +205,16 @@ async fn foreground_confirmation_is_bounded_and_does_not_replace_a_stalled_worke
             }
         );
     }
+    assert_eq!(confirm_focus(7, || Some(7), || Matched).await, Matched);
+    assert_eq!(confirm_focus(7, || Some(7), || Changed).await, Changed);
+    assert_eq!(
+        confirm_focus(7, || Some(8), || panic!("wrong window")).await,
+        Changed
+    );
+    assert_eq!(
+        confirm_focus(7, || None, || panic!("no focus")).await,
+        Unavailable
+    );
     assert!(confirm_frontmost(42, || Some(42)).await);
     assert!(!confirm_frontmost(42, || Some(41)).await);
     assert!(!confirm_frontmost(42, || None).await);

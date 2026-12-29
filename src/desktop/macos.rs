@@ -373,6 +373,9 @@ impl OwnedCF {
     }
 
     fn copy_attribute(&self, name: &CStr) -> Result<(i32, Option<Self>), ProtectedEntryReason> {
+        if !ax_worker::in_time() {
+            return Err(ProtectedEntryReason::CannotComplete);
+        }
         unsafe {
             let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
             if key.is_null() {
@@ -904,6 +907,15 @@ impl Driver for MacDesktop {
         ))
     }
 
+    fn focused_window(
+        &self,
+        focus: &WindowIdentity,
+        front: Option<&WindowIdentity>,
+    ) -> Option<WindowInfo> {
+        let current = self.screens.read().unwrap().clone();
+        screen::focused_window(&current, &self.core.privacy().excluded_apps, focus, front)
+    }
+
     fn hit_test(&self, (x, y): (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
         let screens = self.screens.read().ok()?.clone();
         let display = screens.iter().find(|s| s.pixels.contains(x, y))?;
@@ -926,6 +938,18 @@ impl Driver for MacDesktop {
                 tokio::task::spawn_blocking(move || screen::preflight(&driver, &target)).await
             };
             let result = match first {
+                // Keys and text have no press point to hit-test. Prove focus itself.
+                Ok((CheckResult::Matched, Some(_))) if target.anchor.is_none() => {
+                    let foreground = target.evidence.foreground.clone();
+                    let target = target.clone();
+                    let driver = self.clone();
+                    ax_worker::confirm_focus(
+                        foreground,
+                        || accessibility::focused_window().map(Some),
+                        move || screen::preflight(&driver, &target).0,
+                    )
+                    .await
+                }
                 Ok((CheckResult::Matched | CheckResult::Changed, Some(pid))) => {
                     let Some(pin) = pinned_hit(target).filter(|hit| hit.pid == pid) else {
                         tracing::debug!(
