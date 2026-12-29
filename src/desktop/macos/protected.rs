@@ -57,6 +57,7 @@ pub struct Foreground<T> {
     pub window: T,
 }
 
+#[allow(dead_code)]
 pub fn merge_focus<T: PartialEq>(
     before: Foreground<T>,
     system: Result<Option<T>, ProtectedEntryReason>,
@@ -83,6 +84,98 @@ pub fn merge_focus<T: PartialEq>(
             window_id: before.window_id.to_string(),
         },
         _ => Unavailable,
+    }
+}
+
+/// Focused-control window ownership check.
+///
+/// Cross-process focus is always rejected. Within the same foreground process,
+/// controls hosted in the focused window or in a same-process auxiliary/popover
+/// window (for example a browser omnibox suggestions dropdown, sheet, floating
+/// panel, or an embedded WebView control without an `AXWindow`) are allowed
+/// after `check_roles` confirms the element is not a secure text field. A
+/// different standard document window (`AXStandardWindow`) of the same process
+/// is still rejected.
+pub fn control_owner_allowed(
+    foreground_pid: i32,
+    control_pid: i32,
+    same_window: bool,
+    window_pid: Option<i32>,
+    window_subrole: Option<&str>,
+) -> bool {
+    if foreground_pid <= 0 || control_pid != foreground_pid {
+        return false;
+    }
+    if same_window {
+        return true;
+    }
+    match window_pid {
+        Some(pid) if pid != foreground_pid => false,
+        Some(_) => window_subrole != Some("AXStandardWindow"),
+        None => true,
+    }
+}
+
+/// Resolve system-wide and application-scoped AX focus samples for a live text
+/// entry check.
+///
+/// Positive protection (`SecureField` / `SecureInput`) always wins, even if the
+/// foreground window changed. Within a stable foreground window (`before ==
+/// after`), both elements have already passed `check_roles` and
+/// `control_owner_allowed`:
+/// - Two verified non-secure same-process controls (even when system/app focus
+///   diverges between a field and its same-process popup) yield `Clear`.
+/// - One verified non-secure same-process control paired with `NoValue` or
+///   `Unsupported` yields `Clear`.
+/// - Dual `NoValue`/`Unsupported` (for example custom-drawn/WebView controls
+///   that do not expose `AXFocusedUIElement`) yields `UnknownFocus` bound to
+///   the stable foreground window.
+pub fn resolve_entry_focus<T: PartialEq>(
+    before: Foreground<T>,
+    system: Result<Option<T>, ProtectedEntryReason>,
+    app: Result<Option<T>, ProtectedEntryReason>,
+    after: Foreground<T>,
+) -> TextEntryEvidence {
+    use ProtectedEntryReason::*;
+    use TextEntryEvidence::*;
+    if matches!(
+        (&system, &app),
+        (Err(SecureField | SecureInput), _) | (_, Err(SecureField | SecureInput))
+    ) {
+        return Protected;
+    }
+    if before != after
+        || before.pid <= 0
+        || before.window_id == 0
+        || before.application.trim().is_empty()
+    {
+        return Unavailable;
+    }
+    match (system, app) {
+        (Err(Untrusted | CannotComplete | QueryFailed), _)
+        | (_, Err(Untrusted | CannotComplete | QueryFailed)) => Unavailable,
+        (Ok(Some(_)), Ok(Some(_)))
+        | (Ok(Some(_)), Ok(None) | Err(Unsupported))
+        | (Ok(None) | Err(Unsupported), Ok(Some(_))) => Clear,
+        (Ok(None) | Err(Unsupported), Ok(None) | Err(Unsupported)) => UnknownFocus {
+            application: before.application,
+            window_id: before.window_id.to_string(),
+        },
+        (Err(SecureField | SecureInput), _) | (_, Err(SecureField | SecureInput)) => Protected,
+    }
+}
+
+/// Decide whether a single bounded retry is safe for a transient AX entry
+/// sample. Positive protection (`Protected`, `SecureInput`, `SecureField`) and
+/// lost trust (`Untrusted`) are terminal and never retried.
+#[cfg_attr(test, allow(dead_code))]
+pub fn should_retry_entry(result: Result<&TextEntryEvidence, ProtectedEntryReason>) -> bool {
+    use ProtectedEntryReason::*;
+    match result {
+        Ok(TextEntryEvidence::Clear | TextEntryEvidence::Protected) => false,
+        Ok(TextEntryEvidence::Unavailable | TextEntryEvidence::UnknownFocus { .. }) => true,
+        Err(SecureInput | SecureField | Untrusted) => false,
+        Err(CannotComplete | QueryFailed | Unsupported) => true,
     }
 }
 
@@ -461,5 +554,107 @@ mod tests {
             assert_eq!(ax_focused_application(status, Some(7)), Err(QueryFailed));
         }
         assert_eq!(ax_attribute(-25212, Some(7)), Err(QueryFailed));
+    }
+
+    #[test]
+    fn control_owner_allows_same_process_popups_but_rejects_cross_process_and_standard_windows() {
+        assert!(control_owner_allowed(
+            100,
+            100,
+            true,
+            Some(100),
+            Some("AXStandardWindow")
+        ));
+        for subrole in [
+            None,
+            Some("AXUnknown"),
+            Some("AXDialog"),
+            Some("AXSystemDialog"),
+            Some("AXFloatingWindow"),
+            Some("AXPopover"),
+        ] {
+            assert!(
+                control_owner_allowed(100, 100, false, Some(100), subrole),
+                "expected same-process auxiliary subrole {subrole:?} to be allowed"
+            );
+        }
+        assert!(control_owner_allowed(100, 100, false, None, None));
+        assert!(!control_owner_allowed(
+            100,
+            100,
+            false,
+            Some(100),
+            Some("AXStandardWindow")
+        ));
+        assert!(!control_owner_allowed(100, 200, true, Some(100), None));
+        assert!(!control_owner_allowed(100, 100, false, Some(200), None));
+        assert!(!control_owner_allowed(0, 0, true, Some(0), None));
+    }
+
+    #[test]
+    fn resolve_entry_focus_handles_popups_and_fallbacks_without_weakening_protection() {
+        use ProtectedEntryReason::*;
+        use TextEntryEvidence::*;
+        let fg = |pid, win| Foreground {
+            pid,
+            application: "Chrome".into(),
+            window_id: win,
+            window: win,
+        };
+        assert_eq!(
+            resolve_entry_focus(fg(10, 42), Ok(Some(1)), Ok(Some(2)), fg(10, 42)),
+            Clear
+        );
+        for missing in [Ok(None), Err(Unsupported)] {
+            assert_eq!(
+                resolve_entry_focus(fg(10, 42), Ok(Some(1)), missing, fg(10, 42)),
+                Clear
+            );
+            assert_eq!(
+                resolve_entry_focus(fg(10, 42), missing, Ok(Some(1)), fg(10, 42)),
+                Clear
+            );
+            assert_eq!(
+                resolve_entry_focus(fg(10, 42), missing, missing, fg(10, 42)),
+                UnknownFocus {
+                    application: "Chrome".into(),
+                    window_id: "42".into(),
+                }
+            );
+        }
+        for protected in [Err(SecureField), Err(SecureInput)] {
+            assert_eq!(
+                resolve_entry_focus(fg(10, 42), protected, Ok(Some(1)), fg(10, 42)),
+                Protected
+            );
+            assert_eq!(
+                resolve_entry_focus(fg(10, 42), Ok(None), protected, fg(99, 77)),
+                Protected
+            );
+        }
+        assert_eq!(
+            resolve_entry_focus(fg(10, 42), Ok(Some(1)), Ok(Some(1)), fg(20, 42)),
+            Unavailable
+        );
+        assert_eq!(
+            resolve_entry_focus(fg(10, 42), Ok(Some(1)), Err(CannotComplete), fg(10, 42)),
+            Unavailable
+        );
+        assert_eq!(
+            resolve_entry_focus(fg(10, 42), Err(Untrusted), Ok(Some(1)), fg(10, 42)),
+            Unavailable
+        );
+        assert!(!should_retry_entry(Ok(&Clear)));
+        assert!(!should_retry_entry(Ok(&Protected)));
+        assert!(!should_retry_entry(Err(SecureInput)));
+        assert!(!should_retry_entry(Err(SecureField)));
+        assert!(!should_retry_entry(Err(Untrusted)));
+        assert!(should_retry_entry(Ok(&Unavailable)));
+        assert!(should_retry_entry(Ok(&UnknownFocus {
+            application: "Chrome".into(),
+            window_id: "42".into(),
+        })));
+        assert!(should_retry_entry(Err(CannotComplete)));
+        assert!(should_retry_entry(Err(QueryFailed)));
     }
 }

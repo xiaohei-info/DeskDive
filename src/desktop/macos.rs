@@ -410,24 +410,104 @@ impl OwnedCF {
         let Some(control) = self
             .attribute(c"AXFocusedUIElement")
             .and_then(|value| value.map(Self::element).transpose())
-            .inspect_err(ax_failure("focused_element"))?
+            .inspect_err(|reason| {
+                tracing::debug!(
+                    stage = "focused_element",
+                    ?reason,
+                    foreground_pid = foreground.pid,
+                    "AX entry check failed"
+                );
+            })?
         else {
             return Ok(None);
         };
-        let role = control.string(c"AXRole").inspect_err(ax_failure("role"));
+        let role = control.string(c"AXRole").inspect_err(|reason| {
+            tracing::debug!(
+                stage = "role",
+                ?reason,
+                foreground_pid = foreground.pid,
+                "AX entry check failed"
+            );
+        });
         let subrole = control.string(c"AXSubrole");
-        protected::check_roles(
-            role.as_ref().ok().and_then(|s| s.as_deref()),
-            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
-        )
-        .inspect_err(ax_failure("role_protection"))?;
-        if control.pid().inspect_err(ax_failure("control_pid"))? != foreground.pid
-            || control
-                .required_element(c"AXWindow")
-                .inspect_err(ax_failure("control_window"))?
-                != foreground.window
-        {
-            return Err(QueryFailed).inspect_err(ax_failure("control_owner"));
+        let role_ref = role.as_ref().ok().and_then(|s| s.as_deref());
+        let subrole_ref = subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e);
+        protected::check_roles(role_ref, subrole_ref).inspect_err(|reason| {
+            tracing::debug!(
+                stage = "role_protection",
+                ?reason,
+                foreground_pid = foreground.pid,
+                role = role_ref,
+                "AX entry check failed"
+            );
+        })?;
+        let control_pid = control.pid().inspect_err(|reason| {
+            tracing::debug!(
+                stage = "control_pid",
+                ?reason,
+                foreground_pid = foreground.pid,
+                role = role_ref,
+                "AX entry check failed"
+            );
+        })?;
+        let (same_window, window_pid, window_subrole) = match control.attribute(c"AXWindow") {
+            Ok(Some(raw)) => {
+                let win = raw.element().inspect_err(ax_failure("control_window"))?;
+                let win_pid = win.pid().inspect_err(ax_failure("control_window_pid"))?;
+                let same = win == foreground.window;
+                let win_subrole = if same {
+                    None
+                } else {
+                    match win.string(c"AXSubrole") {
+                        Ok(value) => value,
+                        Err(ProtectedEntryReason::Unsupported) => None,
+                        Err(reason) => {
+                            tracing::debug!(
+                                stage = "control_window_subrole",
+                                ?reason,
+                                foreground_pid = foreground.pid,
+                                control_pid,
+                                win_pid,
+                                role = role_ref,
+                                "AX entry check failed"
+                            );
+                            return Err(reason);
+                        }
+                    }
+                };
+                (same, Some(win_pid), win_subrole)
+            }
+            Ok(None) | Err(ProtectedEntryReason::Unsupported) => (false, None, None),
+            Err(reason) => {
+                tracing::debug!(
+                    stage = "control_window",
+                    ?reason,
+                    foreground_pid = foreground.pid,
+                    control_pid,
+                    role = role_ref,
+                    "AX entry check failed"
+                );
+                return Err(reason);
+            }
+        };
+        if !protected::control_owner_allowed(
+            foreground.pid,
+            control_pid,
+            same_window,
+            window_pid,
+            window_subrole.as_deref(),
+        ) {
+            tracing::warn!(
+                stage = "control_owner",
+                foreground_pid = foreground.pid,
+                control_pid,
+                same_window,
+                ?window_pid,
+                window_subrole = window_subrole.as_deref(),
+                role = role_ref,
+                "AX entry check rejected control owner"
+            );
+            return Err(QueryFailed);
         }
         Ok(Some(control))
     }

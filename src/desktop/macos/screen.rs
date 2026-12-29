@@ -1009,8 +1009,12 @@ impl QuartzWindow {
 // only when exactly one window owned by that PID has this unrounded frame.
 pub(super) fn unique_window(pid: i32, frame: CGRect) -> Option<u32> {
     let list = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0)?;
+    unique_window_in_list(&list, pid, frame)
+}
+
+fn unique_window_in_list(list: &CFArray, pid: i32, frame: CGRect) -> Option<u32> {
     let mut found = None;
-    for dict in &list {
+    for dict in list {
         unsafe {
             let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
             if owner.is_null() {
@@ -1038,10 +1042,17 @@ pub(super) fn quartz_identity(pid: i32, frame: CGRect) -> Option<(String, u32)> 
         0,
     )?;
     let selected = window_in_list(&list, &[], &[], None, true)?;
-    if selected.pid != pid || !unsafe { CGRectEqualToRect(selected.rect, frame) } {
+    if selected.pid != pid {
         return None;
     }
-    Some((selected.owner?, selected.id))
+    if unsafe { CGRectEqualToRect(selected.rect, frame) } {
+        return Some((selected.owner?, selected.id));
+    }
+    // Same-process auxiliary windows (such as browser omnibox suggestion popups)
+    // can appear in front of the focused main window at layer 0. Fall back to
+    // resolving the exact AXFocusedWindow frame within the verified front PID.
+    let id = unique_window_in_list(&list, pid, frame)?;
+    Some((selected.owner?, id))
 }
 
 fn window_alpha(dict: CFRef) -> Option<f64> {

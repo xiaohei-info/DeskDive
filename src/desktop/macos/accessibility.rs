@@ -50,7 +50,21 @@ pub(in crate::desktop) fn entry()
     let after = system.foreground();
     check_trust()?;
     let (_, after) = after?;
-    let mut evidence = protected::merge_focus(before, system_focus, app_focus, after);
+    let foreground_changed = before != after;
+    let system_err = system_focus.as_ref().err().copied();
+    let app_err = app_focus.as_ref().err().copied();
+    let pid = before.pid;
+    let mut evidence = protected::resolve_entry_focus(before, system_focus, app_focus, after);
+    if evidence == TextEntryEvidence::Unavailable {
+        tracing::debug!(
+            stage = "focus_consistency",
+            pid,
+            foreground_changed,
+            ?system_err,
+            ?app_err,
+            "AX entry focus consistency unresolved"
+        );
+    }
     if let TextEntryEvidence::UnknownFocus { application, .. } = &mut evidence {
         // Bind to the captured bundle, even for a named AX window.
         let Some(bundle) = &window.app else {

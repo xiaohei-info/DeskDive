@@ -57,32 +57,84 @@ fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntry
 
 // Existing admission, per-character and per-key probes bypass the coordinator.
 // Give them the same bounded execution and never convert a failure into NoValue.
+async fn sample_entry_with_retry<F>(
+    mut check_trust: impl FnMut() -> Result<(), ProtectedEntryReason>,
+    mut probe: impl FnMut() -> F,
+) -> Result<Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason>, DesktopError>
+where
+    F: Future<
+        Output = Result<
+            Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason>,
+            DesktopError,
+        >,
+    >,
+{
+    const RETRY_DELAY: Duration = Duration::from_millis(20);
+    if let Err(reason) = check_trust() {
+        return Ok(Err(reason));
+    }
+    let first = probe().await?;
+    let retryable = match &first {
+        Ok((evidence, _)) => protected::should_retry_entry(Ok(evidence)),
+        Err(reason) => protected::should_retry_entry(Err(*reason)),
+    };
+    if !retryable {
+        return Ok(first);
+    }
+    tokio::time::sleep(RETRY_DELAY).await;
+    if let Err(reason) = check_trust() {
+        return Ok(Err(reason));
+    }
+    probe().await
+}
+
 pub(in crate::desktop) async fn text_entry(
     apps: &[String],
 ) -> (TextEntryEvidence, Option<WindowIdentity>) {
     static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
-    // Secure Input remains observable even while a previous AX worker is busy.
-    if let Err(reason) = accessibility::check_trust() {
-        return (reason.evidence(), None);
-    }
-    let sample = DRIVER
-        .run(STATELESS_TIMEOUT, || {
+    let sample = sample_entry_with_retry(accessibility::check_trust, || {
+        DRIVER.run(STATELESS_TIMEOUT, || {
             Box::pin(native(&ENTRY, HelperKind::SemanticEntry, || {
                 Ok(checked_entry())
             }))
         })
-        .await;
+    })
+    .await;
     match sample {
         Ok(Ok((evidence, window)))
             if evidence != TextEntryEvidence::Protected
                 && app_excluded(apps, || window.app.as_deref()) =>
         {
+            tracing::warn!(
+                stage = "excluded_app",
+                pid = ?window.process_id,
+                "AX text_entry blocked for excluded application"
+            );
             (TextEntryEvidence::Unavailable, None)
         }
-        Ok(Ok((evidence, window))) => (evidence, Some(window)),
-        Ok(Err(reason)) => (reason.evidence(), None),
+        Ok(Ok((evidence, window))) => {
+            if evidence == TextEntryEvidence::Unavailable {
+                tracing::warn!(
+                    stage = "focus_consistency",
+                    pid = ?window.process_id,
+                    "AX text_entry unavailable after verification"
+                );
+            }
+            (evidence, Some(window))
+        }
+        Ok(Err(reason)) => {
+            let evidence = reason.evidence();
+            if evidence == TextEntryEvidence::Unavailable {
+                tracing::warn!(
+                    stage = "entry_probe",
+                    ?reason,
+                    "AX text_entry unavailable after verification"
+                );
+            }
+            (evidence, None)
+        }
         Err(error) => {
-            tracing::debug!(stage = "worker", %error, "AX entry check failed");
+            tracing::warn!(stage = "worker", %error, "AX text_entry worker failed");
             (TextEntryEvidence::Unavailable, None)
         }
     }
@@ -938,6 +990,64 @@ mod tests {
         let secure = evidence(5, Err(ProtectedEntryReason::SecureInput)).sample;
         assert_eq!(secure.source, EntrySource::SecureInput);
         assert_eq!(secure.state, EntryState::Protected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_entry_retries_transient_focus_failure_once_but_never_retries_protection() {
+        use ProtectedEntryReason::*;
+        use TextEntryEvidence::*;
+        let mut attempts = 0usize;
+        let recovered = sample_entry_with_retry(
+            || Ok(()),
+            || {
+                attempts += 1;
+                let out = if attempts == 1 {
+                    Err(CannotComplete)
+                } else {
+                    Ok((Clear, window()))
+                };
+                std::future::ready(Ok(out))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(recovered, Ok((Clear, window())));
+
+        let mut protected_attempts = 0usize;
+        let protected = sample_entry_with_retry(
+            || Ok(()),
+            || {
+                protected_attempts += 1;
+                std::future::ready(Ok(Ok((Protected, window()))))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(protected_attempts, 1);
+        assert_eq!(protected, Ok((Protected, window())));
+
+        let mut trust_checks = 0usize;
+        let mut probe_attempts = 0usize;
+        let escalated = sample_entry_with_retry(
+            || {
+                trust_checks += 1;
+                if trust_checks == 1 {
+                    Ok(())
+                } else {
+                    Err(SecureInput)
+                }
+            },
+            || {
+                probe_attempts += 1;
+                std::future::ready(Ok(Ok((Unavailable, window()))))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(trust_checks, 2);
+        assert_eq!(probe_attempts, 1);
+        assert_eq!(escalated, Err(SecureInput));
     }
 
     #[tokio::test]
