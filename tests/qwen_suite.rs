@@ -1730,3 +1730,80 @@ async fn dashscope_text_without_a_screen_responds_immediately() {
         }
     );
 }
+
+#[tokio::test]
+async fn dashscope_primes_silent_audio_before_post_tool_image_when_no_mic_audio_arrived() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, TaskKind::Run);
+    let (mut ws, setup) = setup_request(&listener).await;
+    send(
+        &mut ws,
+        json!({"type":"session.updated","session":{
+            "turn_detection":setup["turn_detection"],
+            "capabilities":{"image_prerequisite":"audio_sent"}
+        }}),
+    )
+    .await;
+    let epoch = client.epoch().await;
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![10, -10]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    send(&mut ws, json!({"type":"input_audio_buffer.committed"})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"r_tool"}}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"type":"response.function_call_arguments.done","response_id":"r_tool",
+            "call_id":"call_inspect","name":"inspect","arguments":"{}"}),
+    )
+    .await;
+    finish_calls(&mut ws, Some("r_tool")).await;
+    let BrainEvent::Update {
+        envelope,
+        update: Update::Ready(Action::Inspect { target: None }),
+    } = client.next().await
+    else {
+        panic!("expected inspect tool call");
+    };
+    let now = tokio::time::Instant::now();
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: envelope.command_id,
+            result: ResultMsg::Executed {
+                receipt: deskdive::desktop::Receipt {
+                    observation_id: 10,
+                    started_at: now,
+                    completed_at: now,
+                },
+                timings: deskdive::control::Timings {
+                    queued: Duration::ZERO,
+                    grounding: None,
+                    execution: Duration::ZERO,
+                },
+            },
+        })
+        .unwrap();
+    let reply = read(&mut ws).await;
+    assert_eq!(reply["item"]["call_id"], "call_inspect");
+    // Offer the post-action screenshot without sending any new microphone audio.
+    client.offer_frame(10, image::Rgba([255; 4]));
+    let primer = read(&mut ws).await;
+    assert_eq!(primer["type"], "input_audio_buffer.append");
+    assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    assert_eq!(
+        client.next().await,
+        BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Sent(10)
+        }
+    );
+}

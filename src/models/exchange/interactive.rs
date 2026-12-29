@@ -346,17 +346,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             _ => return Err(invalid_response()),
         };
         let frames = self.wire.encode(message);
-        let [frame] = frames.now.as_slice() else {
+        if frames.now.is_empty() {
             return Err(invalid_response());
-        };
-        let message = Message::text(frame.to_string());
+        }
         if ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        self.socket
-            .feed(message)
-            .await
-            .map_err(|_| ModelError::Transport("WebSocket connection failed".into()))?;
+        for frame in &frames.now {
+            let message = Message::text(frame.to_string());
+            self.socket
+                .feed(message)
+                .await
+                .map_err(|_| ModelError::Transport("WebSocket connection failed".into()))?;
+        }
         self.writing_image = true;
         Ok(())
     }

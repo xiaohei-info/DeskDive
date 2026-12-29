@@ -70,10 +70,16 @@ pub(super) fn build(
     )?))
 }
 
+// DashScope Qwen Omni Realtime requires at least one audio frame in the active
+// input_audio_buffer before input_image_buffer.append (20 ms silence at 16 kHz).
+const SILENT_PRIMER_SAMPLES: usize = 320;
+
 #[derive(Clone)]
 pub(in crate::models) struct DashScopeRealtime {
     cache: ProviderCacheConfig,
     custom: bool,
+    audio_before_image: bool,
+    audio_buffered: bool,
     calls: realtime::ResponseCalls,
 }
 
@@ -85,10 +91,13 @@ impl DashScopeRealtime {
     ) -> Result<Live, ModelError> {
         let url = route(profile)?;
         let host = url.host_str().unwrap_or_default();
+        let custom = !host.trim_end_matches('.').ends_with(".aliyuncs.com");
         let wire = Self {
             cache: profile.cache.clone().unwrap_or_default(),
             calls: Default::default(),
-            custom: !host.trim_end_matches('.').ends_with(".aliyuncs.com"),
+            custom,
+            audio_before_image: !custom,
+            audio_buffered: false,
         };
         Ok(Live::with_wire(
             Transport::realtime(url, key)?,
@@ -122,12 +131,17 @@ impl InteractiveWire for DashScopeRealtime {
             if self.custom {
                 openai_compat::cache(&mut session, &self.cache);
             }
-            setup_session(socket, session, self.custom).await
+            let negotiated = setup_session(socket, session, self.custom).await?;
+            self.audio_before_image =
+                negotiated.capabilities.image_prerequisite == Some(ImagePrerequisite::AudioSent);
+            self.audio_buffered = false;
+            Ok(negotiated)
         })
     }
 
     fn interrupted(&mut self) {
         self.calls = Default::default();
+        self.audio_buffered = false;
     }
 
     fn audio_policy(&self) -> AudioPolicy {
@@ -136,8 +150,26 @@ impl InteractiveWire for DashScopeRealtime {
 
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
+            Outbound::Audio(pcm) => {
+                if !pcm.is_empty() {
+                    self.audio_buffered = true;
+                }
+                realtime::encode(Outbound::Audio(pcm))
+            }
             Outbound::Image(data) => {
-                json!({"type":"input_image_buffer.append","image":data}).into()
+                let image = json!({"type":"input_image_buffer.append","image":data});
+                if self.audio_before_image && !self.audio_buffered {
+                    let mut frames = realtime::encode(Outbound::Audio(vec![0; SILENT_PRIMER_SAMPLES]));
+                    frames.now.push(image);
+                    self.audio_buffered = true;
+                    frames
+                } else {
+                    image.into()
+                }
+            }
+            Outbound::Commit | Outbound::Respond => {
+                self.audio_buffered = false;
+                realtime::encode(message)
             }
             other => realtime::encode(other),
         }
@@ -148,6 +180,17 @@ impl InteractiveWire for DashScopeRealtime {
         value: Value,
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
+        if matches!(
+            value["type"].as_str(),
+            Some(
+                "input_audio_buffer.committed"
+                    | "input_audio_buffer.cleared"
+                    | "response.created"
+                    | "response.done"
+            )
+        ) {
+            self.audio_buffered = false;
+        }
         self.calls.decode(value, stale, true)
     }
 }
@@ -242,5 +285,66 @@ mod tests {
             assert_eq!(caps.image_ready(false, true), after_text);
             assert!(caps.image_ready(true, false));
         }
+    }
+
+    #[test]
+    fn dashscope_primes_silent_audio_before_image_when_audio_buffer_is_empty() {
+        let mut wire = DashScopeRealtime {
+            cache: Default::default(),
+            custom: false,
+            audio_before_image: true,
+            audio_buffered: false,
+            calls: Default::default(),
+        };
+        // First image after an empty audio buffer prepends a silent PCM16 frame.
+        let first = wire.encode(Outbound::Image("img1"));
+        assert_eq!(first.now.len(), 2);
+        assert_eq!(first.now[0]["type"], "input_audio_buffer.append");
+        assert_eq!(
+            first.now[1],
+            json!({"type":"input_image_buffer.append","image":"img1"})
+        );
+        // Second image in the same audio buffer cycle sends only the image.
+        let second = wire.encode(Outbound::Image("img2"));
+        assert_eq!(second.now.len(), 1);
+        assert_eq!(second.now[0]["type"], "input_image_buffer.append");
+
+        // Server turn completion resets the audio buffer, requiring a primer again.
+        wire.decode(
+            json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
+            &|_| false,
+        )
+        .unwrap();
+        let after_done = wire.encode(Outbound::Image("img3"));
+        assert_eq!(after_done.now.len(), 2);
+        assert_eq!(after_done.now[0]["type"], "input_audio_buffer.append");
+        assert_eq!(after_done.now[1]["type"], "input_image_buffer.append");
+
+        // Real microphone audio satisfies the constraint without a silent primer.
+        wire.decode(json!({"type":"input_audio_buffer.committed"}), &|_| false)
+            .unwrap();
+        let real_audio = wire.encode(Outbound::Audio(vec![1, -1]));
+        assert_eq!(real_audio.now.len(), 1);
+        assert_eq!(real_audio.now[0]["type"], "input_audio_buffer.append");
+        let after_real_audio = wire.encode(Outbound::Image("img4"));
+        assert_eq!(after_real_audio.now.len(), 1);
+        assert_eq!(after_real_audio.now[0]["type"], "input_image_buffer.append");
+    }
+
+    #[test]
+    fn compatible_gateway_without_audio_prerequisite_sends_image_without_primer() {
+        let mut wire = DashScopeRealtime {
+            cache: Default::default(),
+            custom: true,
+            audio_before_image: false,
+            audio_buffered: false,
+            calls: Default::default(),
+        };
+        let frames = wire.encode(Outbound::Image("img"));
+        assert_eq!(frames.now.len(), 1);
+        assert_eq!(
+            frames.now[0],
+            json!({"type":"input_image_buffer.append","image":"img"})
+        );
     }
 }
