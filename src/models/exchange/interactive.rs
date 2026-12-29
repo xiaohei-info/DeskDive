@@ -1261,6 +1261,10 @@ impl Live {
                     session
                         .publish(&ctx, &destination, &mut connection, &mut input, frame)
                         .await?;
+                    if session.retire_socket {
+                        let _ = connection.socket.close(None).await;
+                        return Ok(());
+                    }
                 }
             }
 
@@ -1713,6 +1717,7 @@ struct Session {
     done_while_pending: bool,
     provisional_tool_seen: bool,
     task_finished: bool,
+    retire_socket: bool,
     continue_after_rotation: bool,
     latest: Option<(Observation, u64)>,
     pointing: VecDeque<(Observation, u64, Option<NormPoint>)>,

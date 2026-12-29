@@ -392,7 +392,10 @@ impl InteractiveWire for GeminiLive {
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             events.push(Event::Transcript(text.into()));
         }
-        if content["inputTranscription"]["finished"] == true && content["interrupted"] != true {
+        let activity_end = value["voiceActivity"]["type"].as_str() == Some("ACTIVITY_END");
+        if (content["inputTranscription"]["finished"] == true || activity_end)
+            && content["interrupted"] != true
+        {
             events.push(Event::Committed);
         }
         if eligible {
@@ -1094,5 +1097,67 @@ mod tests {
         )
         .unwrap();
         assert!(wire.pending_tool_image.is_none());
+    }
+
+    #[test]
+    fn voice_activity_end_commits_input_transcription_without_finished_flag() {
+        let mut wire = GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: false,
+            fallback: Some(String::new()),
+            generation_config: json!({}),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
+        };
+        assert!(
+            wire.decode(
+                json!({"voiceActivity":{"audioOffset":"0.360s","type":"ACTIVITY_START"}}),
+                &|_| false,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let partial = wire
+            .decode(
+                json!({"serverContent":{"inputTranscription":{"text":"open browser"}}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(&partial[..], [Event::Transcript(text)] if text == "open browser"));
+        let committed = wire
+            .decode(
+                json!({"voiceActivity":{"audioOffset":"4.760s","type":"ACTIVITY_END"}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(&committed[..], [Event::Committed]));
+
+        // Combined finished + ACTIVITY_END emits Committed once, and interrupted suppresses it.
+        let both = wire
+            .decode(
+                json!({
+                    "serverContent":{"inputTranscription":{"text":"hi","finished":true}},
+                    "voiceActivity":{"type":"ACTIVITY_END"}
+                }),
+                &|_| false,
+            )
+            .unwrap();
+        assert_eq!(
+            both.iter()
+                .filter(|event| matches!(event, Event::Committed))
+                .count(),
+            1
+        );
+        let interrupted = wire
+            .decode(
+                json!({
+                    "serverContent":{"interrupted":true},
+                    "voiceActivity":{"type":"ACTIVITY_END"}
+                }),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(!interrupted.iter().any(|event| matches!(event, Event::Committed)));
     }
 }

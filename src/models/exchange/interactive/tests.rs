@@ -1885,16 +1885,13 @@ async fn task_seam_gemini_continues_across_empty_response_and_go_away_without_fi
     assert!(
         matches!(events.next().await,Some(Ok(BrainEvent::TaskFinish(f))) if f.summary == "cannot proceed")
     );
-    assert!(
-        timeout(Duration::from_millis(60), events.next())
-            .await
-            .is_err()
-    );
-    assert!(
-        timeout(Duration::from_millis(60), next.next())
-            .await
-            .is_err()
-    );
+    // Gemini Live retires the connection cleanly after an unanswered finish tool call
+    // without echoing a toolResponse or emitting a duplicate turn-complete event.
+    assert!(timeout(WAIT, events.next()).await.unwrap().is_none());
+    assert!(matches!(
+        timeout(WAIT, next.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_)))
+    ));
     assert_eq!(live.usage.snapshot().rotations, 1);
 }
 
@@ -2917,5 +2914,110 @@ async fn speech_destination_rejects_tool_calls_instead_of_silently_dropping() {
     assert!(matches!(
         result.unwrap(),
         Some(Err(ModelError::Protocol(msg))) if msg.contains("Structured tools unavailable")
+    ));
+}
+
+#[tokio::test]
+async fn gemini_live_finish_retires_socket_cleanly_even_with_pending_context_rotation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let (owner, (tx, mut events)) =
+        ExchangeContext::open(snapshot(), || None, || stream_client(&live));
+    let (mut peer, _) = gemini_setup(&listener).await;
+    write(&mut peer, json!({"setupComplete":{}})).await;
+    let Some(Ok(BrainEvent::EpochStarted { connection_id, .. })) = events.next().await else {
+        panic!("expected EpochStarted")
+    };
+    owner.send_modify(|s| s.response.exchange.connection_id = connection_id);
+    tx.unbounded_send(BrainInput::Text("switch chart to weekly".into()))
+        .unwrap();
+    assert_eq!(
+        read(&mut peer).await["realtimeInput"]["text"],
+        "switch chart to weekly"
+    );
+
+    // Exceed high-water so a ContextBudget rotation is pending when finish arrives.
+    write(
+        &mut peer,
+        json!({"usageMetadata":{"promptTokenCount":178_524,"responseTokenCount":92}}),
+    )
+    .await;
+    write(
+        &mut peer,
+        json!({
+            "toolCall":{
+                "functionCalls":[{
+                    "id":"call_finish_1",
+                    "name":"finish",
+                    "args":{"status":"completed","summary":"Switched to weekly chart."}
+                }]
+            }
+        }),
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.next()).await.unwrap(),
+        Some(Ok(BrainEvent::TaskFinish(finish))) if finish.summary == "Switched to weekly chart."
+    ));
+    // Must close cleanly without offering BarrierReady or opening a racing setup.
+    assert!(timeout(WAIT, events.next()).await.unwrap().is_none());
+    assert!(matches!(
+        timeout(WAIT, peer.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_)))
+    ));
+    assert!(timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+    assert_eq!(live.usage.snapshot().rotations, 0);
+}
+
+#[tokio::test]
+async fn gemini_live_activity_end_commits_provisional_speech_and_retires_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let mut state = snapshot();
+    state.response.origin.turn_id = 0;
+    let (owner, (tx, mut events)) =
+        ExchangeContext::open(state, || None, || stream_client(&live));
+    let (mut peer, _) = gemini_setup(&listener).await;
+    write(&mut peer, json!({"setupComplete":{}})).await;
+    let Some(Ok(BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    })) = timeout(WAIT, events.next()).await.unwrap()
+    else {
+        panic!("expected EpochStarted")
+    };
+    owner.send_modify(|s| {
+        s.response.exchange.connection_id = connection_id;
+        s.response.exchange.prompt_epoch = prompt_epoch;
+        s.response.exchange.stream_turn = 1;
+    });
+
+    tx.unbounded_send(BrainInput::Audio(vec![120; 320]))
+        .unwrap();
+    assert!(read(&mut peer).await["realtimeInput"]["audio"].is_object());
+    write(
+        &mut peer,
+        json!({"voiceActivity":{"audioOffset":"0.360s","type":"ACTIVITY_START"}}),
+    )
+    .await;
+    write(
+        &mut peer,
+        json!({"serverContent":{"inputTranscription":{"text":"切到周线图"}}}),
+    )
+    .await;
+    write(
+        &mut peer,
+        json!({"voiceActivity":{"audioOffset":"3.200s","type":"ACTIVITY_END"}}),
+    )
+    .await;
+
+    assert_eq!(
+        timeout(WAIT, events.next()).await.unwrap().unwrap().unwrap(),
+        BrainEvent::InputTranscript("切到周线图".into())
+    );
+    assert!(timeout(WAIT, events.next()).await.unwrap().is_none());
+    assert!(matches!(
+        timeout(WAIT, peer.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_)))
     ));
 }

@@ -226,7 +226,12 @@ impl Session {
                     }
                     Progress::Incoming(packet) => {
                         match self.handle_incoming(ctx, destination, connection, packet, true).await? {
-                            Some(invalidated) => retired |= invalidated,
+                            Some(invalidated) => {
+                                retired |= invalidated;
+                                if self.retire_socket {
+                                    return Ok(false);
+                                }
+                            }
                             None => return Err(ModelError::Transport("WebSocket closed during image upload".into())),
                         }
                     }
@@ -1500,6 +1505,15 @@ impl Session {
                     }
                 }
                 Event::Committed => {
+                    if let Destination::Speech(events) = destination {
+                        if self.speaking && !self.transcript.is_empty() {
+                            self.finish_utterance(events).await?;
+                            self.audio_pending = false;
+                            self.awaiting_turn = false;
+                            self.response.disarm();
+                        }
+                        continue;
+                    }
                     if self.interrupted
                         && !self.transcript.is_empty()
                         && let Destination::Brain(events) = destination
@@ -1511,6 +1525,21 @@ impl Session {
                                 &mut self.transcript,
                             )))
                             .await?;
+                    } else if self.is_provisional()
+                        && self.audio_policy == AudioPolicy::Continuous
+                        && !self.transcript.is_empty()
+                        && !self.response.open()
+                        && self.eligible()
+                        && let Destination::Brain(events) = destination
+                    {
+                        // Continuous-audio servers auto-generate a response or tool call
+                        // right after VAD end. Emit the transcript and retire this socket
+                        // so an unanswered un-admitted tool call cannot stall reuse.
+                        self.audio_pending = false;
+                        self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                            .await?;
+                        self.retire_socket = true;
+                        break;
                     }
                     if self.eligible() && self.pending.is_empty() && !self.response.superseded() {
                         self.response.wait();
@@ -1764,6 +1793,9 @@ impl Session {
                         self.revoke();
                         self.awaiting_turn = true;
                         self.tool_calls(ctx, events, connection, calls).await?;
+                        if self.retire_socket {
+                            break;
+                        }
                     }
                 }
                 Event::Withdraw(ids) => {
@@ -1868,6 +1900,9 @@ impl Session {
                         self.awaiting_turn = true;
                         if !calls.is_empty() {
                             self.tool_calls(ctx, events, connection, calls).await?;
+                            if self.retire_socket {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -1902,6 +1937,13 @@ impl Session {
                     }
                 }
             }
+        }
+        if self.retire_socket {
+            if !connection.writing_image {
+                let _ = connection.socket.close(None).await;
+                return Ok(None);
+            }
+            return Ok(Some(true));
         }
         if invalidated {
             connection.after_screen = None;
@@ -2032,9 +2074,15 @@ impl Session {
             self.response.retire(false);
             self.active_response = None;
             self.invalidate();
-            return self
-                .finish_turn(ctx, events, BrainEvent::TaskFinish(finish))
-                .await;
+            self.finish_turn(ctx, events, BrainEvent::TaskFinish(finish))
+                .await?;
+            // ToolResponse-driven protocols (e.g. Gemini Live) stall server generation
+            // until a toolCall is answered, while answering finish triggers an unwanted
+            // follow-up reply. Retire this socket so the next turn opens a fresh session.
+            if self.capabilities.continuation == Some(ContinuationTrigger::ToolResponse) {
+                self.retire_socket = true;
+            }
+            return Ok(());
         }
         // A realtime call may be repeated in the terminal response. Gemini
         // addresses independent batches and may reuse a completed id.
