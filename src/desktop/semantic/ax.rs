@@ -90,8 +90,11 @@ where
     probe().await
 }
 
+/// `typing` marks a probe that gates real input. Passive samples (capture
+/// gating, self-check) report unavailability through their result, not a warning.
 pub(in crate::desktop) async fn text_entry(
     apps: &[String],
+    typing: bool,
 ) -> (TextEntryEvidence, Option<WindowIdentity>) {
     static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
     let sample = sample_entry_with_retry(accessibility::check_trust, || {
@@ -116,21 +119,13 @@ pub(in crate::desktop) async fn text_entry(
         }
         Ok(Ok((evidence, window))) => {
             if evidence == TextEntryEvidence::Unavailable {
-                tracing::warn!(
-                    stage = "focus_consistency",
-                    pid = ?window.process_id,
-                    "AX text_entry unavailable after verification"
-                );
+                unavailable(typing, "focus_consistency", window.process_id, None);
             }
             (evidence, Some(window))
         }
         Ok(Err(reason)) => {
             if reason.evidence() == TextEntryEvidence::Unavailable {
-                tracing::warn!(
-                    stage = "entry_probe",
-                    ?reason,
-                    "AX text_entry unavailable after verification"
-                );
+                unavailable(typing, "entry_probe", None, Some(reason));
             }
             (reason.evidence(), None)
         }
@@ -138,6 +133,15 @@ pub(in crate::desktop) async fn text_entry(
             tracing::warn!(stage = "worker", %error, "AX text_entry worker failed");
             (TextEntryEvidence::Unavailable, None)
         }
+    }
+}
+
+fn unavailable(typing: bool, stage: &str, pid: Option<u32>, reason: Option<ProtectedEntryReason>) {
+    const MESSAGE: &str = "AX text_entry unavailable after verification";
+    if typing {
+        tracing::warn!(stage, ?pid, ?reason, "{MESSAGE}");
+    } else {
+        tracing::debug!(stage, ?pid, ?reason, "{MESSAGE}");
     }
 }
 

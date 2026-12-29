@@ -1130,7 +1130,8 @@ impl Driver for MacDesktop {
     }
 
     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
-        let (evidence, window) = semantic::ax::text_entry(&self.core.privacy().excluded_apps).await;
+        let (evidence, window) =
+            semantic::ax::text_entry(&self.core.privacy().excluded_apps, false).await;
         // Secure Input can block the probe before AX supplies an identity.
         Ok(if window.is_some() {
             evidence.sampled_in(window)
@@ -1146,13 +1147,15 @@ impl Driver for MacDesktop {
         token: &CancellationToken,
         interrupted: &CancellationToken,
     ) -> Result<(), DesktopError> {
-        protected::guard_key_down(
-            key,
-            held,
-            token,
-            interrupted,
-            Driver::text_entry_evidence(self),
-        )
+        protected::guard_key_down(key, held, token, interrupted, async {
+            let (evidence, window) =
+                semantic::ax::text_entry(&self.core.privacy().excluded_apps, true).await;
+            Ok(if window.is_some() {
+                evidence.sampled_in(window)
+            } else {
+                evidence
+            })
+        })
         .await
     }
 
@@ -1186,7 +1189,7 @@ impl Driver for MacDesktop {
             || async {
                 edge.check()?;
                 let (evidence, window) =
-                    semantic::ax::text_entry(&self.core.privacy().excluded_apps).await;
+                    semantic::ax::text_entry(&self.core.privacy().excluded_apps, true).await;
                 edge.check()?;
                 if evidence == TextEntryEvidence::Protected && window.is_some() {
                     return Ok(evidence.sampled_in(window));
