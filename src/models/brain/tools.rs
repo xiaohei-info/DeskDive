@@ -28,6 +28,22 @@ pub(in crate::models) fn finish(
     serde_json::from_value(args).map_err(|_| invalid("Invalid finish status or summary"))
 }
 
+fn key_tool_description(os: &str) -> &'static str {
+    if os == "macos" {
+        r#"Press a key chord on macOS. Supply separate key names; use "Cmd" for Command shortcuts (not "Ctrl"), e.g. ["Cmd","L"]."#
+    } else {
+        r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#
+    }
+}
+
+fn key_chord_error(os: &str) -> &'static str {
+    if os == "macos" {
+        r#"chord must be an array of key names, e.g. ["Cmd","L"]"#
+    } else {
+        r#"chord must be an array of key names, e.g. ["Ctrl","L"]"#
+    }
+}
+
 fn declarations(motor: super::MotorMode) -> Vec<Value> {
     profiled(motor, super::ToolProfile::Full, true)
 }
@@ -130,7 +146,7 @@ pub(super) fn profiled(
         ),
         function(
             "key",
-            r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#,
+            key_tool_description(std::env::consts::OS),
             json!({"chord":{"type":"array","items":string}}),
             &["chord"],
         ),
@@ -935,9 +951,8 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             delta: integer(&args["delta"], "delta must be a signed 32-bit integer")?,
         },
         "key" => Action::Key {
-            chord: Vec::<String>::deserialize(&args["chord"]).map_err(|_| {
-                invalid(r#"chord must be an array of key names, e.g. ["Ctrl","L"]"#)
-            })?,
+            chord: Vec::<String>::deserialize(&args["chord"])
+                .map_err(|_| invalid(key_chord_error(std::env::consts::OS)))?,
         },
         "inspect" => Action::Inspect {
             target: args
@@ -1019,6 +1034,26 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_tool_description_uses_cmd_on_macos_and_ctrl_elsewhere() {
+        let mac = key_tool_description("macos");
+        assert!(mac.contains("macOS") && mac.contains(r#"["Cmd","L"]"#), "{mac}");
+        assert!(key_chord_error("macos").contains(r#"["Cmd","L"]"#));
+        for os in ["windows", "linux"] {
+            let desc = key_tool_description(os);
+            assert!(desc.contains(r#"["Ctrl","L"]"#) && !desc.contains("macOS"), "{desc}");
+            assert!(key_chord_error(os).contains(r#"["Ctrl","L"]"#));
+        }
+        let tools = declarations(super::super::MotorMode::Direct);
+        let key_desc = tools
+            .iter()
+            .find(|tool| tool["name"] == "key")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(key_desc, key_tool_description(std::env::consts::OS));
+    }
 
     #[test]
     fn compact_targets_are_fixed_arrays_and_annotate_covers_drawing() {

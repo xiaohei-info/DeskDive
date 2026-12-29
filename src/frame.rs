@@ -747,6 +747,7 @@ pub(crate) enum CaretContext {
     Progress,
     Review {
         plain_enter: bool,
+        shortcut_chord: bool,
         text_action: bool,
         outside_checked_spatial_pins: bool,
     },
@@ -778,14 +779,20 @@ impl CaretContext {
             |pixels: u32, source: u32| f64::from(pixels - 1) / f64::from((source - 1).max(1));
         let (rx, ry) = (ratio(w, bounds.width), ratio(h, bounds.height));
         let narrow = (2. * rx).ceil().clamp(1., 2.) as u32;
-        let (plain_enter, text_action, spatial) = match self {
+        let (plain_enter, shortcut_chord, text_action, spatial) = match self {
             Self::Public => return (4, 48),
             Self::Progress => return (narrow, (48. * ry.min(1.)).ceil() as u32),
             Self::Review {
                 plain_enter,
+                shortcut_chord,
                 text_action,
                 outside_checked_spatial_pins,
-            } => (plain_enter, text_action, outside_checked_spatial_pins),
+            } => (
+                plain_enter,
+                shortcut_chord,
+                text_action,
+                outside_checked_spatial_pins,
+            ),
         };
         // Project the stroke endpoints, including the ROI offset, back to the source.
         let axis = |origin: i32, start: u32, size: u32, r: f64| {
@@ -817,7 +824,7 @@ impl CaretContext {
             });
         let wide = (w, h) == (bounds.width, bounds.height)
             && scale.is_some_and(|s| s >= 2.)
-            && (plain_enter || spatial);
+            && (plain_enter || shortcut_chord || spatial);
         let source_height = match scale {
             Some(s) if width == 1 && (plain_enter || text_action) => (50. * s).ceil().min(64.),
             _ => 48.,
@@ -1255,6 +1262,48 @@ mod tests {
         let before = observation(1, &[]);
         let after = observation(2, &[(50, 40, 4, 32)]);
         assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+    }
+
+    #[test]
+    fn retina_caret_blink_is_filtered_for_shortcut_chords_but_not_text_input() {
+        let mut before = observation(1, &[]);
+        before.monitors.push(crate::desktop::MonitorInfo {
+            id: "retina".into(),
+            bounds: before.bounds,
+            primary: true,
+            scale_factor: 2.0,
+            work_area: None,
+        });
+        let mut after = observation(2, &[(50, 40, 4, 32)]);
+        after.monitors = before.monitors.clone();
+        assert_eq!(
+            compare_roi(
+                &before,
+                &after,
+                ROI,
+                CaretContext::Review {
+                    plain_enter: false,
+                    shortcut_chord: true,
+                    text_action: false,
+                    outside_checked_spatial_pins: false,
+                },
+            ),
+            RoiComparison::CursorFlickerOnly
+        );
+        assert_eq!(
+            compare_roi(
+                &before,
+                &after,
+                ROI,
+                CaretContext::Review {
+                    plain_enter: false,
+                    shortcut_chord: false,
+                    text_action: true,
+                    outside_checked_spatial_pins: false,
+                },
+            ),
+            RoiComparison::MeaningfulChange
+        );
     }
 
     /// A 4x32 stroke whose edge columns only clear the noise floor on half

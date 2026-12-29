@@ -183,6 +183,11 @@ impl Attempt {
         let context = CaretContext::Review {
             plain_enter: matches!(step, ResolvedStep::Key { chord }
                 if matches!(chord.as_slice(), [key] if matches!(key.to_ascii_lowercase().as_str(), "enter" | "return" | "kp_enter"))),
+            shortcut_chord: matches!(step, ResolvedStep::Key { chord }
+                if chord.iter().any(|key| matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "ctrl" | "control" | "alt" | "option" | "cmd" | "command" | "meta" | "super" | "win"
+                ))),
             text_action: matches!(step, ResolvedStep::Text(_)),
             outside_checked_spatial_pins: false,
         };
