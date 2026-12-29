@@ -765,12 +765,15 @@ fn assemble_bundle(
         None if speech_profile.adapter == brain_profile.adapter
             && matches!(
                 speech_profile.adapter.as_str(),
-                "gemini-live" | "openai-realtime"
+                "gemini-live" | "openai-realtime" | "qwen-omni-realtime"
             ) =>
         {
             let same_route = if speech_profile.adapter == "gemini-live" {
                 brain::gemini_live::route(&speech_profile)?
                     == brain::gemini_live::route(&brain_profile)?
+            } else if speech_profile.adapter == "qwen-omni-realtime" {
+                brain::qwen_omni_realtime::route(&speech_profile)?
+                    == brain::qwen_omni_realtime::route(&brain_profile)?
             } else {
                 wire::realtime::route(&speech_profile)? == wire::realtime::route(&brain_profile)?
             };

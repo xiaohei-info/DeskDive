@@ -2611,3 +2611,311 @@ fn post_action_returns_verified_for_fresh_inspect_and_wait_but_not_circle() {
     ));
     assert!(PostAction::for_result("circle", &executed_with_obs(4), Some(1)).is_none());
 }
+
+#[tokio::test]
+async fn provisional_speech_with_server_asr_emits_transcript_without_spurious_response_create() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "qwen-omni-realtime");
+    let mut state = snapshot();
+    state.response.origin.turn_id = 0;
+    let (input, rx) = mpsc::unbounded();
+    let (owner_tx, mut stream) = ExchangeContext::open(
+        state,
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let (ev_tx, mut events) = mpsc::unbounded();
+    let pump = tokio::spawn(async move {
+        while let Some(item) = stream.next().await {
+            if ev_tx.unbounded_send(item).is_err() {
+                break;
+            }
+        }
+    });
+    let mut peer = {
+        let (mut peer, mut session) = accept_session(&listener).await;
+        session["input_audio_transcription"] = json!({"model": "qwen3-asr-flash-realtime"});
+        write(
+            &mut peer,
+            json!({"type": "session.updated", "session": session}),
+        )
+        .await;
+        peer
+    };
+    let Some(Ok(BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    })) = timeout(WAIT, events.next()).await.unwrap()
+    else {
+        panic!("expected EpochStarted");
+    };
+    owner_tx.send_modify(|s| {
+        s.response.exchange.connection_id = connection_id;
+        s.response.exchange.prompt_epoch = prompt_epoch;
+        s.response.exchange.stream_turn = 1;
+    });
+
+    input
+        .unbounded_send(BrainInput::Audio(vec![120; 320]))
+        .unwrap();
+    assert_eq!(read(&mut peer).await["type"], "input_audio_buffer.append");
+    write(&mut peer, json!({"type": "input_audio_buffer.speech_stopped"})).await;
+    write(&mut peer, json!({"type": "input_audio_buffer.committed"})).await;
+    // Server-side ASR handles provisional speech without issuing an un-admitted response.create.
+    assert!(timeout(Duration::from_millis(80), peer.next()).await.is_err());
+
+    write(
+        &mut peer,
+        json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "打开 Hyperliquid 的 BTC 页面"
+        }),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, events.next()).await.unwrap().unwrap().unwrap(),
+        BrainEvent::InputTranscript("打开 Hyperliquid 的 BTC 页面".into())
+    );
+
+    // Owner admits the turn (turn_id = 1) on the warm socket and executes the tool call.
+    owner_tx.send_modify(|s| {
+        s.response.origin.turn_id = 1;
+        s.response.exchange.stream_turn = 2;
+    });
+    input
+        .unbounded_send(BrainInput::Text("打开 Hyperliquid 的 BTC 页面".into()))
+        .unwrap();
+    assert_eq!(read(&mut peer).await["type"], "conversation.item.create");
+    assert_eq!(read(&mut peer).await["type"], "response.create");
+    write(
+        &mut peer,
+        json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_admitted",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_open",
+                    "name": "semantic_action",
+                    "status": "completed",
+                    "arguments": "{\"intent\":\"open_url\",\"target\":\"https://app.hyperliquid.xyz/trade/BTC\",\"expected_effect\":\"Open Hyperliquid BTC page\"}"
+                }]
+            }
+        }),
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.next()).await.unwrap().unwrap().unwrap(),
+        BrainEvent::Update {
+            update: crate::models::Update::SemanticAction { .. },
+            ..
+        }
+    ));
+    drop(input);
+    pump.abort();
+}
+
+#[tokio::test]
+async fn provisional_speech_tool_call_with_transcript_emits_transcript_and_retires_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "qwen-omni-realtime");
+    let mut state = snapshot();
+    state.response.origin.turn_id = 0;
+    let (input, rx) = mpsc::unbounded();
+    let (owner_tx, mut stream) = ExchangeContext::open(
+        state,
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let (ev_tx, mut events) = mpsc::unbounded();
+    let pump = tokio::spawn(async move {
+        while let Some(item) = stream.next().await {
+            if ev_tx.unbounded_send(item).is_err() {
+                break;
+            }
+        }
+    });
+    let mut peer = {
+        let (mut peer, session) = accept_session(&listener).await;
+        write(
+            &mut peer,
+            json!({"type": "session.updated", "session": session}),
+        )
+        .await;
+        peer
+    };
+    let Some(Ok(BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    })) = timeout(WAIT, events.next()).await.unwrap()
+    else {
+        panic!("expected EpochStarted");
+    };
+    owner_tx.send_modify(|s| {
+        s.response.exchange.connection_id = connection_id;
+        s.response.exchange.prompt_epoch = prompt_epoch;
+        s.response.exchange.stream_turn = 1;
+    });
+
+    input
+        .unbounded_send(BrainInput::Audio(vec![120; 320]))
+        .unwrap();
+    assert_eq!(read(&mut peer).await["type"], "input_audio_buffer.append");
+    write(&mut peer, json!({"type": "input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut peer).await["type"], "response.create");
+    write(
+        &mut peer,
+        json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "打开 Hyperliquid 的 BTC 页面"
+        }),
+    )
+    .await;
+    write(
+        &mut peer,
+        json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_provisional",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_prov",
+                    "name": "semantic_action",
+                    "status": "completed",
+                    "arguments": "{\"intent\":\"open_url\",\"target\":\"https://www.hyperliquid.xyz/\"}"
+                }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, events.next()).await.unwrap().unwrap().unwrap(),
+        BrainEvent::InputTranscript("打开 Hyperliquid 的 BTC 页面".into())
+    );
+    // The socket carrying the unanswered provisional tool call closes cleanly.
+    assert!(timeout(WAIT, events.next()).await.unwrap().is_none());
+    drop(input);
+    let _ = pump.await;
+}
+
+#[tokio::test]
+async fn provisional_speech_tool_call_without_transcript_errors_instead_of_hanging() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "qwen-omni-realtime");
+    let mut state = snapshot();
+    state.response.origin.turn_id = 0;
+    let (input, rx) = mpsc::unbounded();
+    let (owner_tx, mut stream) = ExchangeContext::open(
+        state,
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let (ev_tx, mut events) = mpsc::unbounded();
+    let pump = tokio::spawn(async move {
+        while let Some(item) = stream.next().await {
+            if ev_tx.unbounded_send(item).is_err() {
+                break;
+            }
+        }
+    });
+    let mut peer = {
+        let (mut peer, session) = accept_session(&listener).await;
+        write(
+            &mut peer,
+            json!({"type": "session.updated", "session": session}),
+        )
+        .await;
+        peer
+    };
+    let Some(Ok(BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    })) = timeout(WAIT, events.next()).await.unwrap()
+    else {
+        panic!("expected EpochStarted");
+    };
+    owner_tx.send_modify(|s| {
+        s.response.exchange.connection_id = connection_id;
+        s.response.exchange.prompt_epoch = prompt_epoch;
+        s.response.exchange.stream_turn = 1;
+    });
+
+    input
+        .unbounded_send(BrainInput::Audio(vec![120; 320]))
+        .unwrap();
+    assert_eq!(read(&mut peer).await["type"], "input_audio_buffer.append");
+    write(&mut peer, json!({"type": "input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut peer).await["type"], "response.create");
+    write(
+        &mut peer,
+        json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_no_transcript",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_orphan",
+                    "name": "semantic_action",
+                    "status": "completed",
+                    "arguments": "{\"intent\":\"open_url\",\"target\":\"https://example.com\"}"
+                }]
+            }
+        }),
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.next()).await.unwrap(),
+        Some(Err(ModelError::Protocol(_)))
+    ));
+    drop(input);
+    let _ = pump.await;
+}
+
+#[tokio::test]
+async fn speech_destination_rejects_tool_calls_instead_of_silently_dropping() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = serde_json::from_value(json!({
+        "adapter": "openai-realtime",
+        "model": "transcribe",
+        "endpoint": format!("ws://{}", listener.local_addr().unwrap())
+    }))
+    .unwrap();
+    let live = OpenAiRealtime::client(&profile, None, MotorMode::Unspecified, true).unwrap();
+    let (_input, rx) = mpsc::unbounded();
+    let mut events = Speech::open(&live, ctx(), rx.boxed());
+    let server = async {
+        let (mut peer, session) = accept_session(&listener).await;
+        write(
+            &mut peer,
+            json!({"type": "session.updated", "session": session}),
+        )
+        .await;
+        write(
+            &mut peer,
+            json!({
+                "type": "response.done",
+                "response": {
+                    "id": "resp_speech_tool",
+                    "status": "completed",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "call_bad",
+                        "name": "semantic_action",
+                        "status": "completed",
+                        "arguments": "{\"intent\":\"open_url\",\"target\":\"https://example.com\"}"
+                    }]
+                }
+            }),
+        )
+        .await;
+        peer
+    };
+    let (result, _peer) = tokio::join!(timeout(WAIT, events.next()), server);
+    assert!(matches!(
+        result.unwrap(),
+        Some(Err(ModelError::Protocol(msg))) if msg.contains("Structured tools unavailable")
+    ));
+}

@@ -83,6 +83,10 @@ impl Session {
             })
     }
 
+    fn is_provisional(&self) -> bool {
+        self.owner.is_some() && self.active.as_ref().is_some_and(|a| a.origin.turn_id == 0)
+    }
+
     pub(super) fn exchange(&self) -> ExchangeRef {
         if let Some(binding) = &self.active {
             return binding.exchange;
@@ -878,6 +882,7 @@ impl Session {
         self.baseline = None;
         self.response.disarm();
         self.done_while_pending = false;
+        self.provisional_tool_seen = false;
         self.awaiting_turn = false;
         if self.owner.is_some()
             && !self.turn_withdrawn
@@ -1552,9 +1557,20 @@ impl Session {
                     }
                     if self.audio_pending && self.visual.is_none() {
                         self.revoke();
-                        connection.dispatch(ctx, Outbound::Respond).await?;
-                        self.audio_pending = false;
-                        self.awaiting_turn = true;
+                        if matches!(destination, Destination::Brain(_))
+                            && self.is_provisional()
+                            && self.capabilities.input_transcription
+                        {
+                            // Server-side input transcription completes on commit
+                            // without generating an un-admitted response or tool call.
+                            self.audio_pending = false;
+                            self.awaiting_turn = true;
+                            self.response.wait();
+                        } else {
+                            connection.dispatch(ctx, Outbound::Respond).await?;
+                            self.audio_pending = false;
+                            self.awaiting_turn = true;
+                        }
                     }
                 }
                 Event::SpeechStarted | Event::Interrupted
@@ -1642,6 +1658,18 @@ impl Session {
                     {
                         self.active = None;
                         events.emit(BrainEvent::InputTranscript(text)).await?;
+                    } else if self.is_provisional()
+                        && self.capabilities.input_transcription
+                        && !self.response.open()
+                        && self.eligible()
+                        && let Destination::Brain(events) = destination
+                    {
+                        self.audio_pending = false;
+                        if !text.trim().is_empty() {
+                            StagedTurn::append_delta(&mut self.transcript, &text)?;
+                        }
+                        self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                            .await?;
                     } else if !text.is_empty() && self.eligible() {
                         StagedTurn::append_delta(&mut self.transcript, &text)?;
                         self.response.wait();
@@ -1704,10 +1732,35 @@ impl Session {
                         // There is no Turn to own the call, even on a warm socket.
                         return Ok(None);
                     }
+                    if matches!(destination, Destination::Speech(_)) {
+                        if !calls.is_empty() {
+                            return Err(ModelError::Protocol(
+                                "Structured tools unavailable for this session".into(),
+                            ));
+                        }
+                        continue;
+                    }
                     if let Destination::Brain(events) = destination
                         && !self.interrupted
                         && self.eligible()
                     {
+                        if self.is_provisional() {
+                            if calls.is_empty() {
+                                continue;
+                            }
+                            self.provisional_tool_seen = true;
+                            if !self.transcript.is_empty() {
+                                self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                                    .await?;
+                                return Ok(None);
+                            }
+                            if self.audio_policy == AudioPolicy::Continuous {
+                                return Err(ModelError::Protocol(
+                                    "Tool call received before turn was admitted".into(),
+                                ));
+                            }
+                            continue;
+                        }
                         self.revoke();
                         self.awaiting_turn = true;
                         self.tool_calls(ctx, events, connection, calls).await?;
@@ -1778,11 +1831,37 @@ impl Session {
                     if let Destination::Speech(events) = destination {
                         self.awaiting_turn = false;
                         self.finish_utterance(events).await?;
+                        if matches!(status, Completion::Tools(ref calls) if !calls.is_empty()) {
+                            return Err(ModelError::Protocol(
+                                "Structured tools unavailable for this session".into(),
+                            ));
+                        }
+                        if matches!(status, Completion::Failed) {
+                            return Err(ModelError::Protocol(
+                                "Realtime response did not complete".into(),
+                            ));
+                        }
                         continue;
                     }
                     let Destination::Brain(events) = destination else {
                         unreachable!()
                     };
+                    if self.is_provisional()
+                        && (matches!(status, Completion::Tools(_)) || self.provisional_tool_seen)
+                    {
+                        self.speaking = false;
+                        self.awaiting_turn = false;
+                        self.audio_pending = false;
+                        self.provisional_tool_seen = false;
+                        if !self.transcript.is_empty() {
+                            self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                                .await?;
+                            return Ok(None);
+                        }
+                        return Err(ModelError::Protocol(
+                            "Tool call received before turn was admitted".into(),
+                        ));
+                    }
                     if let Completion::Tools(calls) = status {
                         // The response carrying a call may end before or after its
                         // result. Never finish the follow-up on this terminal.
@@ -1896,6 +1975,7 @@ impl Session {
         self.playback = Playback::default();
         self.response.retire(true);
         self.interrupted = true;
+        self.provisional_tool_seen = false;
         self.continue_after_rotation = false;
         self.turn_withdrawn = false;
         self.staged.abort();

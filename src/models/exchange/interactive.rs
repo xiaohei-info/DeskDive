@@ -245,6 +245,8 @@ pub(in crate::models) fn negotiate(
     }
     caps.no_store = declared["no_store"] == true;
     caps.resume = declared["resume"] == true;
+    caps.input_transcription |= session["input_audio_transcription"].is_object()
+        || session["audio"]["input"]["transcription"].is_object();
     // Only compatible realtime peers have a cumulative playback event.
     caps.cumulative_ack = caps.audio_output
         && caps.continuation == Some(ContinuationTrigger::ResponseCreate)
@@ -1707,6 +1709,7 @@ struct Session {
     delivery: delivery::Delivery,
     awaiting_turn: bool,
     done_while_pending: bool,
+    provisional_tool_seen: bool,
     task_finished: bool,
     continue_after_rotation: bool,
     latest: Option<(Observation, u64)>,

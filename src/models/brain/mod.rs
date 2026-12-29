@@ -96,6 +96,7 @@ pub struct InteractiveCapabilities {
     pub supports_playback_ack: bool,
     pub no_response_create: bool,
     pub context_window_compression: bool,
+    pub input_transcription: bool,
 }
 
 impl InteractiveCapabilities {
