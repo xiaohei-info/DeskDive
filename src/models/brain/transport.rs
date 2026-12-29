@@ -715,6 +715,7 @@ pub async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     value: Value,
 ) -> Result<(), ModelError> {
+    ws_trace(">>", &value);
     socket
         .send(Message::text(value.to_string()))
         .await
@@ -763,6 +764,72 @@ pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
 }
 
 async fn receive_packet<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Result<Option<Value>, ModelError> {
+    let result = receive_packet_inner(socket).await;
+    match &result {
+        Ok(Some(value)) => ws_trace("<<", value),
+        Ok(None) => ws_trace("<<", &serde_json::json!("closed")),
+        Err(error) => ws_trace("<<", &serde_json::json!(format!("{error:?}"))),
+    }
+    result
+}
+
+/// Local diagnostics: message types and sizes, never media payloads.
+pub(in crate::models) fn ws_trace(direction: &str, value: &Value) {
+    use std::io::Write;
+    const HIDDEN: &[&str] = &[
+        "audio",
+        "image",
+        "image_url",
+        "delta",
+        "data",
+        "instructions",
+        "tools",
+        "transcript",
+        "text",
+        "stash",
+    ];
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    if HIDDEN.contains(&key.as_str()) && (item.is_string() || key == "tools") {
+                        *item = Value::from(format!("<{} bytes>", item.to_string().len()));
+                    } else {
+                        redact(item);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(redact),
+            Value::String(text) if text.chars().count() > 300 => {
+                *text = text.chars().take(300).collect::<String>() + "...";
+            }
+            _ => {}
+        }
+    }
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let size = value.to_string().len();
+    let mut value = value.clone();
+    redact(&mut value);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(format!("{home}/.config/deskdive/run/ws-trace.log")) {
+        let _ = writeln!(file, "{now} {direction} {size} {value}");
+    }
+}
+
+async fn receive_packet_inner<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
 ) -> Result<Option<Value>, ModelError> {
     while let Some(message) = socket.next().await {

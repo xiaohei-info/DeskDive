@@ -353,6 +353,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             return Err(ModelError::Cancelled);
         }
         for frame in &frames.now {
+            crate::models::brain::transport::ws_trace(">>", frame);
             let message = Message::text(frame.to_string());
             self.socket
                 .feed(message)

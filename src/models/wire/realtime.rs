@@ -144,6 +144,10 @@ pub(super) fn endpoint(profile: &ProfileConfig) -> Result<Url, ModelError> {
     url.set_scheme(scheme)
         .map_err(|_| ModelError::Config("Invalid realtime endpoint".into()))?;
     let path = url.path().trim_end_matches('/');
+    if url.host_str() == Some("openrouter.ai") {
+        url.set_path("/api/alpha/realtime");
+        return Ok(url);
+    }
     let base = path
         .strip_suffix("/v1/realtime")
         .or_else(|| path.strip_suffix("/v1"))
@@ -170,6 +174,9 @@ pub(in crate::models) async fn update_session(
     mut session: Value,
 ) -> Result<Value, ModelError> {
     let mut created = receive_live(socket).await?.ok_or_else(invalid_response)?;
+    if created["type"] == "openrouter.session.started" {
+        created = receive_live(socket).await?.ok_or_else(invalid_response)?;
+    }
     if created["type"] != "session.created" {
         return Err(ModelError::Protocol("Expected session.created".into()));
     }
@@ -991,5 +998,20 @@ mod tests {
         assert!(
             matches!(&result[0], Event::Done{status:Completion::Tools(calls), ..} if calls.len()==1)
         );
+    }
+
+    #[test]
+    fn openrouter_realtime_endpoint_uses_alpha_realtime_path() {
+        let profile = ProfileConfig {
+            adapter: "openai-realtime".into(),
+            endpoint: Some("https://openrouter.ai/api/v1".into()),
+            model: Some("openai/gpt-realtime".into()),
+            ..Default::default()
+        };
+        let url = route(&profile).unwrap();
+        assert_eq!(url.scheme(), "wss");
+        assert_eq!(url.host_str(), Some("openrouter.ai"));
+        assert_eq!(url.path(), "/api/alpha/realtime");
+        assert_eq!(url.query(), Some("model=openai%2Fgpt-realtime"));
     }
 }
